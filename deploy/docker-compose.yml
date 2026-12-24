@@ -1,0 +1,13 @@
+services:
+  floodgate:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: shogi-floodgate
+    restart: unless-stopped
+    stop_grace_period: 20m
+    env_file:
+      - .env
+    volumes:
+      - ../games:/app/games
+      - ../weights:/app/weights

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import random
+from pathlib import Path
 from typing import Optional
 
 from .board import Board
 from .constants import STARTPOS_SFEN
+
+DEFAULT_EXTERNAL_BOOK_PATH = Path("data/book.json")
 
 # Popular opening lines in USI notation:
 # Each entry is a sequence of USI moves from startpos.
@@ -85,13 +89,37 @@ _OPENING_LINES: list[tuple[list[str], int]] = [
 
 
 class OpeningBook:
-    """In-memory SFEN-keyed opening book."""
+    """In-memory SFEN-keyed opening book (built-in curated lines + optional data/book.json)."""
 
-    def __init__(self, lines: Optional[list[tuple[list[str], int]]] = None) -> None:
+    def __init__(
+        self,
+        lines: Optional[list[tuple[list[str], int]]] = None,
+        external_path: Optional[str | Path] = DEFAULT_EXTERNAL_BOOK_PATH,
+    ) -> None:
         self._table: dict[str, dict[str, int]] = {}
         self._rng = random.Random()
         for moves, weight in (lines if lines is not None else _OPENING_LINES):
             self.add_line(moves, weight)
+        if external_path is not None:
+            p = Path(external_path)
+            if p.is_file():
+                self.load_json(p)
+
+    def load_json(self, path: str | Path) -> int:
+        """Merge external {sfen_key: {move_usi: weight}} entries from a JSON file."""
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        added = 0
+        for key, moves_map in data.items():
+            if not isinstance(moves_map, dict):
+                continue
+            bucket = self._table.setdefault(key, {})
+            for u, w in moves_map.items():
+                wi = int(w)
+                if wi > 0:
+                    bucket[u] = bucket.get(u, 0) + wi
+                    added += 1
+        return added
 
     def add_line(self, usi_moves: list[str], weight: int = 1) -> None:
         board = Board(STARTPOS_SFEN)

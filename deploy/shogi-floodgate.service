@@ -1,0 +1,19 @@
+[Unit]
+Description=ShogiAI-Py 24/7 Floodgate Runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/shogi-ai
+EnvironmentFile=/opt/shogi-ai/deploy/.env
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 -u run_floodgate.py --user "$CSA_USER" --password "$CSA_PASSWORD" --eval fast --threads "$THREADS" --tt-mb "$TT_MB" --nnue-path "$NNUE_PATH" --games 0 --delay-ms "$DELAY_MS"'
+Restart=always
+RestartSec=10
+# Wait up to 20 minutes so the current game finishes before forcing stop
+KillSignal=SIGTERM
+TimeoutStopSec=1200
+
+[Install]
+WantedBy=multi-user.target

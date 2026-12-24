@@ -1762,67 +1762,106 @@ static int see_move(const Board *b, uint32_t m) {
 }
 
 /* ============================================================
- * Lockless Shared Transposition Table
+ * Lockless 4-Way Set-Associative Shared Transposition Table
  * ============================================================ */
 typedef struct {
     uint64_t key;
     uint64_t data;
 } TTEntry;
 
-static TTEntry *g_tt = NULL;
-static size_t g_tt_mask = 0;
-static size_t g_tt_size = 0;
+typedef struct {
+    TTEntry entries[4];
+} TTBucket;
 
-static inline uint64_t pack_tt_data(int depth, int score, int flag, uint32_t move) {
+static TTBucket *g_tt = NULL;
+static size_t g_tt_bucket_mask = 0;
+static size_t g_tt_num_buckets = 0;
+static uint8_t g_tt_gen = 0;
+
+static inline uint64_t pack_tt_data(int depth, int score, int flag, uint8_t gen, uint32_t move) {
     uint64_t s = (uint64_t)((uint16_t)(int16_t)score);
     uint64_t d = (uint64_t)(uint8_t)depth;
-    uint64_t f = (uint64_t)(uint8_t)flag;
+    uint64_t fg = (uint64_t)(((gen & 0x3Fu) << 2) | ((uint8_t)flag & 0x3u));
     uint64_t m = (uint64_t)move;
-    return (m << 32) | (s << 16) | (d << 8) | f;
+    return (m << 32) | (s << 16) | (d << 8) | fg;
 }
 
-static inline void unpack_tt_data(uint64_t data, int *depth, int *score, int *flag, uint32_t *move) {
-    *flag = (int)(data & 0xFFu);
+static inline void unpack_tt_data(uint64_t data, int *depth, int *score, int *flag, uint8_t *gen, uint32_t *move) {
+    *flag = (int)(data & 0x3u);
+    *gen = (uint8_t)((data >> 2) & 0x3Fu);
     *depth = (int)((data >> 8) & 0xFFu);
     *score = (int)(int16_t)((data >> 16) & 0xFFFFu);
     *move = (uint32_t)(data >> 32);
 }
 
 static inline int tt_probe(uint64_t h, int *depth, int *score, int *flag, uint32_t *move) {
-    TTEntry e = g_tt[h & g_tt_mask];
-    if ((e.key ^ e.data) == h) {
-        unpack_tt_data(e.data, depth, score, flag, move);
-        return 1;
+    TTBucket *bucket = &g_tt[h & g_tt_bucket_mask];
+    for (int i = 0; i < 4; i++) {
+        TTEntry e = bucket->entries[i];
+        if (e.data != 0ULL && (e.key ^ e.data) == h) {
+            uint8_t gen;
+            unpack_tt_data(e.data, depth, score, flag, &gen, move);
+            return 1;
+        }
     }
     return 0;
 }
 
-static inline void tt_store(uint64_t h, int depth, int score, int flag, uint32_t move) {
-    size_t idx = h & g_tt_mask;
-    TTEntry cur = g_tt[idx];
-    if ((cur.key ^ cur.data) == h) {
+static inline void tt_store_internal(uint64_t h, int depth, int score, int flag, uint32_t move) {
+    TTBucket *bucket = &g_tt[h & g_tt_bucket_mask];
+    uint8_t cur_gen = g_tt_gen;
+    int replace_i = 0;
+    int replace_val = 1000000;
+
+    for (int i = 0; i < 4; i++) {
+        TTEntry cur = bucket->entries[i];
+        if (cur.data == 0ULL) {
+            replace_i = i;
+            break;
+        }
+        if ((cur.key ^ cur.data) == h) {
+            int cd, cs, cf;
+            uint8_t cg;
+            uint32_t cm;
+            unpack_tt_data(cur.data, &cd, &cs, &cf, &cg, &cm);
+            if (cg == cur_gen && depth < cd && flag != TT_EXACT) return;
+            replace_i = i;
+            break;
+        }
         int cd, cs, cf;
+        uint8_t cg;
         uint32_t cm;
-        unpack_tt_data(cur.data, &cd, &cs, &cf, &cm);
-        if (depth < cd && flag != TT_EXACT) return;
+        unpack_tt_data(cur.data, &cd, &cs, &cf, &cg, &cm);
+        int val = (cg == cur_gen ? 256 : 0) + cd;
+        if (val < replace_val) {
+            replace_val = val;
+            replace_i = i;
+        }
     }
-    uint64_t data = pack_tt_data(depth, score, flag, move);
-    g_tt[idx].key = h ^ data;
-    g_tt[idx].data = data;
+
+    uint64_t data = pack_tt_data(depth, score, flag, cur_gen, move);
+    bucket->entries[replace_i].key = h ^ data;
+    bucket->entries[replace_i].data = data;
+}
+
+static inline void tt_store(uint64_t h, int depth, int score, int flag, uint32_t move) {
+    tt_store_internal(h, depth, score, flag, move);
 }
 
 static inline void tt_store_q(uint64_t h, int score, int flag, uint32_t move) {
-    size_t idx = h & g_tt_mask;
-    TTEntry cur = g_tt[idx];
-    if ((cur.key ^ cur.data) == h) {
-        int cd, cs, cf;
-        uint32_t cm;
-        unpack_tt_data(cur.data, &cd, &cs, &cf, &cm);
-        if (cd > 0) return;
+    TTBucket *bucket = &g_tt[h & g_tt_bucket_mask];
+    for (int i = 0; i < 4; i++) {
+        TTEntry cur = bucket->entries[i];
+        if (cur.data != 0ULL && (cur.key ^ cur.data) == h) {
+            int cd, cs, cf;
+            uint8_t cg;
+            uint32_t cm;
+            unpack_tt_data(cur.data, &cd, &cs, &cf, &cg, &cm);
+            if (cd > 0) return;
+            break;
+        }
     }
-    uint64_t data = pack_tt_data(0, score, flag, move);
-    g_tt[idx].key = h ^ data;
-    g_tt[idx].data = data;
+    tt_store_internal(h, 0, score, flag, move);
 }
 
 static inline int score_to_tt(int score, int ply) {
@@ -1850,13 +1889,17 @@ static inline double now_ms(void) {
 
 #define EVAL_CACHE_SIZE 4096
 #define EVAL_CACHE_MASK (EVAL_CACHE_SIZE - 1)
+#define CONT_HIST_STRIDE (16 * NUM_SQ)
+#define CONT_HIST_SIZE (CONT_HIST_STRIDE * CONT_HIST_STRIDE)
 
 typedef struct {
     int thread_id;
     Board board;
     int max_depth;
     uint64_t nodes_limit;
+    double start_ms;
     double deadline_ms;
+    int time_limit_ms;
     int has_deadline;
 
     uint64_t nodes;
@@ -1866,6 +1909,7 @@ typedef struct {
     uint32_t killers[MAX_PLY][2];
     uint32_t countermove[32][NUM_SQ];
     int history[32][NUM_SQ];
+    int16_t *cont_hist;
     int eval_stack[MAX_PLY];
 
     uint64_t eval_key[EVAL_CACHE_SIZE];
@@ -1894,6 +1938,7 @@ static inline int eval_cached(SearchWorker *w, const Board *b) {
 }
 
 #define HISTORY_MAX 32768
+#define CONT_HIST_MAX 16384
 
 static inline void update_history(int *slot, int bonus) {
     int clamped = bonus;
@@ -1904,6 +1949,28 @@ static inline void update_history(int *slot, int bonus) {
     if (next > HISTORY_MAX) next = HISTORY_MAX;
     else if (next < -HISTORY_MAX) next = -HISTORY_MAX;
     *slot = next;
+}
+
+static inline void update_cont_history(SearchWorker *w, uint32_t prev_move, uint32_t m, int bonus) {
+    if (!w->cont_hist || prev_move == MOVE_NONE) return;
+    int prev_idx = (move_piece(prev_move) & 15) * NUM_SQ + move_to_sq(prev_move);
+    int cur_idx = (move_piece(m) & 15) * NUM_SQ + move_to_sq(m);
+    int16_t *slot = &w->cont_hist[prev_idx * CONT_HIST_STRIDE + cur_idx];
+    int clamped = bonus;
+    if (clamped > 1600) clamped = 1600;
+    else if (clamped < -1600) clamped = -1600;
+    int cur = (int)(*slot);
+    int next = cur + clamped - (cur * abs(clamped)) / CONT_HIST_MAX;
+    if (next > CONT_HIST_MAX) next = CONT_HIST_MAX;
+    else if (next < -CONT_HIST_MAX) next = -CONT_HIST_MAX;
+    *slot = (int16_t)next;
+}
+
+static inline int get_cont_history(const SearchWorker *w, uint32_t prev_move, uint32_t m) {
+    if (!w->cont_hist || prev_move == MOVE_NONE) return 0;
+    int prev_idx = (move_piece(prev_move) & 15) * NUM_SQ + move_to_sq(prev_move);
+    int cur_idx = (move_piece(m) & 15) * NUM_SQ + move_to_sq(m);
+    return (int)w->cont_hist[prev_idx * CONT_HIST_STRIDE + cur_idx];
 }
 
 static inline int mvv_lva(uint32_t m) {
@@ -1954,7 +2021,7 @@ static void score_moves(
         } else if (m == cm) {
             scores[i] = 1490000;
         } else {
-            scores[i] = w->history[move_piece(m)][move_to_sq(m)];
+            scores[i] = w->history[move_piece(m)][move_to_sq(m)] + get_cont_history(w, prev_move, m);
         }
     }
 }
@@ -2263,7 +2330,7 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                 if (is_pv) red--;
                 if (!improving) red++;
                 if (is_special_quiet) red--;
-                red -= w->history[move_piece(m)][move_to_sq(m)] / 8000;
+                red -= (w->history[move_piece(m)][move_to_sq(m)] + get_cont_history(w, prev_move, m)) / 10000;
                 if (drop_bad) red++;
                 if (red < 0) red = 0;
                 if (red >= depth) red = depth - 1;
@@ -2295,9 +2362,11 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                 }
                 int bonus = depth * depth * 32;
                 update_history(&w->history[move_piece(m)][move_to_sq(m)], bonus);
+                update_cont_history(w, prev_move, m, bonus);
                 for (int q = 0; q < quiet_cnt; q++) {
                     uint32_t qm = quiet_tried[q];
                     update_history(&w->history[move_piece(qm)][move_to_sq(qm)], -bonus);
+                    update_cont_history(w, prev_move, qm, -bonus);
                 }
             }
             break;
@@ -2374,6 +2443,10 @@ static void *worker_entry(void *arg) {
 
     int start_depth = 1 + (w->thread_id & 1);
     if (start_depth > w->max_depth) start_depth = 1;
+
+    uint32_t prev_best = MOVE_NONE;
+    int prev_score = 0;
+    int stable_iters = 0;
 
     for (int depth = start_depth; depth <= w->max_depth; depth++) {
         w->iter_depth = depth;
@@ -2460,6 +2533,20 @@ static void *worker_entry(void *arg) {
             }
             break;
         }
+
+        if (w->thread_id == 0 && w->has_deadline && depth >= 7) {
+            if (cur_best == prev_best && abs(cur_score - prev_score) <= 35) {
+                stable_iters++;
+            } else {
+                stable_iters = 0;
+            }
+            if (stable_iters >= 4 && (now_ms() - w->start_ms) >= (double)w->time_limit_ms * 0.60) {
+                atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);
+                break;
+            }
+        }
+        prev_best = cur_best;
+        prev_score = cur_score;
     }
     return NULL;
 }
@@ -2474,14 +2561,14 @@ void core_init(int tt_mb) {
     }
     if (tt_mb < 4) tt_mb = 4;
     if (tt_mb > 512) tt_mb = 512;
-    size_t target_entries = ((size_t)tt_mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
-    size_t cap = 1024;
-    while (cap * 2 <= target_entries) cap *= 2;
-    if (g_tt == NULL || g_tt_size != cap) {
+    size_t target_buckets = ((size_t)tt_mb * 1024ULL * 1024ULL) / sizeof(TTBucket);
+    size_t cap = 256;
+    while (cap * 2 <= target_buckets) cap *= 2;
+    if (g_tt == NULL || g_tt_num_buckets != cap) {
         if (g_tt) free(g_tt);
-        g_tt = (TTEntry *)calloc(cap, sizeof(TTEntry));
-        g_tt_size = cap;
-        g_tt_mask = cap - 1;
+        g_tt = (TTBucket *)calloc(cap, sizeof(TTBucket));
+        g_tt_num_buckets = cap;
+        g_tt_bucket_mask = cap - 1;
     }
     if (g_workers == NULL) {
         g_workers = (SearchWorker *)calloc(MAX_THREADS, sizeof(SearchWorker));
@@ -2489,12 +2576,16 @@ void core_init(int tt_mb) {
 }
 
 void core_clear_tt(void) {
-    if (g_tt && g_tt_size > 0) {
-        memset(g_tt, 0, g_tt_size * sizeof(TTEntry));
+    if (g_tt && g_tt_num_buckets > 0) {
+        memset(g_tt, 0, g_tt_num_buckets * sizeof(TTBucket));
     }
+    g_tt_gen = 0;
     if (g_workers) {
         for (int t = 0; t < MAX_THREADS; t++) {
             memset(g_workers[t].eval_key, 0, sizeof(g_workers[t].eval_key));
+            if (g_workers[t].cont_hist) {
+                memset(g_workers[t].cont_hist, 0, CONT_HIST_SIZE * sizeof(int16_t));
+            }
         }
     }
 }
@@ -2641,8 +2732,10 @@ void core_search(
         root.check_hist[root.hist_len] = (int8_t)is_in_check(&root, root.turn);
     }
 
+    g_tt_gen = (uint8_t)((g_tt_gen + 1u) & 0x3Fu);
     atomic_store_explicit(&g_stop_flag, 0, memory_order_relaxed);
-    double deadline = (time_limit_ms > 0) ? (now_ms() + (double)time_limit_ms) : 0.0;
+    double start_t = now_ms();
+    double deadline = (time_limit_ms > 0) ? (start_t + (double)time_limit_ms) : 0.0;
     int has_deadline = (time_limit_ms > 0);
 
     if (g_workers == NULL) {
@@ -2653,6 +2746,9 @@ void core_search(
 
     for (int t = 0; t < num_threads; t++) {
         SearchWorker *w = &workers[t];
+        if (w->cont_hist == NULL) {
+            w->cont_hist = (int16_t *)calloc(CONT_HIST_SIZE, sizeof(int16_t));
+        }
         w->thread_id = t;
         w->board = root;
         if (g_nnue_loaded) {
@@ -2663,7 +2759,9 @@ void core_search(
         }
         w->max_depth = max_depth;
         w->nodes_limit = (t == 0) ? nodes_limit : 0;
+        w->start_ms = start_t;
         w->deadline_ms = deadline;
+        w->time_limit_ms = time_limit_ms;
         w->has_deadline = has_deadline;
         w->nodes = 0;
         w->aborted = 0;

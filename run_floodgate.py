@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 from pathlib import Path
 
 from shogi_ai.csa_client import CSAClient, DEFAULT_FLOODGATE_HOST, DEFAULT_FLOODGATE_PORT
@@ -83,6 +84,23 @@ def main() -> None:
         delay_ms=args.delay_ms,
         log_dir=args.log_dir,
     )
+
+    stop_count = 0
+
+    def _handle_signal(signum, _frame) -> None:
+        nonlocal stop_count
+        stop_count += 1
+        sig_name = signal.Signals(signum).name
+        if stop_count == 1:
+            logging.info("Received %s: will exit cleanly after the current game finishes (send again to force quit)", sig_name)
+            client.stop()
+        else:
+            logging.warning("Received second %s: forcing immediate exit", sig_name)
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
     client.run_forever(max_games=args.games)
 
 

@@ -1,0 +1,25 @@
+# Diverse balanced shogi opening SFENs (6-14 ply) for SPRT and ladder benchmarks
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p5P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7 # ibisha_basic_1
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p5P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7 # ibisha_basic_2
+lnsgkgsnl/1r5b1/p1ppp2pp/1p3pp2/9/2PP5/PP2PPPPP/1BG4R1/LNS1KGSNL b - 7 # yagura_1
+ln1gkg1nl/1r1s1s1b1/p1pppp1pp/1p4p2/9/2PP3P1/PP2PPP1P/1B1S3R1/LN1GKGSNL b - 9 # yagura_2
+lnsgkg1nl/1r5s1/p1pppp1pp/6p2/1p5P1/2P6/PP1PPPP1P/7R1/LNSGKGSNL b Bb 9 # kakugawari_1
+lnsgkgsnl/1r7/p1pppp1pp/6p2/1p7/2P4P1/PPSPPPP1P/7R1/LN1GKGSNL w Bb 10 # kakugawari_2
+lnsgkgsnl/1r5b1/p1pppp2p/6pR1/1p7/2P6/PP1PPPP1P/1B7/LNSGKGSNL w Pp 10 # aigakari_1
+lnsgk1snl/1r4gb1/p1pppp1pp/6p2/1p5P1/6P2/PPPPPP2P/1BG4R1/LNS1KGSNL b - 9 # aigakari_2
+lnsgk1snl/1r4gb1/p1pppp2p/6pR1/1p7/2P6/PP1PPPP1P/1BG6/LNS1KGSNL w Pp 12 # yokofudori_1
+lnsgk1snl/6gb1/p1pppp2p/6pR1/9/1rP6/P2PPPP1P/1BG6/LNS1KGSNL b 2P2p 15 # yokofudori_2
+lnsgkgsnl/5r3/ppppp1bpp/5pp2/7P1/2P6/PP1PPPP1P/1B4GR1/LNSGK1SNL b - 9 # shikenbisha_1
+ln1gkgsnl/1r1s3b1/p1pppp1pp/6p2/1p7/2PP5/PPB1PPPPP/3R5/LNSGKGSNL b - 9 # shikenbisha_2
+lnsg1g1nl/1r3ksb1/p1pppp1pp/1p4p2/9/2PP5/PPB1PPPPP/3R5/LNSGKGSNL b - 9 # shikenbisha_3
+lnsgkg1nl/1r4sb1/p1pppp1pp/6p2/1pP6/9/PP1PPPPPP/1BRS5/LN1GKGSNL b - 9 # sankenbisha_1
+lnsgk1snl/1r4gb1/p1pppp1pp/6p2/1pP6/9/PP1PPPPPP/1BR3G2/LNSGK1SNL b - 9 # sankenbisha_2
+lnsgk1snl/1r4gb1/p1pppp1pp/6p2/1p2P4/2P6/PP1P1PPPP/1B2R4/LNSGKGSNL b - 9 # nakabisha_1
+lnsg1gsnl/1r3k1b1/p1pppp1pp/6p2/1p2P4/2P6/PP1P1PPPP/1B2R4/LNSGKGSNL b - 9 # nakabisha_2
+lnsgkgsnl/4r2b1/pppp1p1pp/4p1p2/7P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7 # gokigen_nakabisha_1
+lnsgkgsnl/4r2b1/pppp1p1pp/6p2/4p2P1/2P1P4/PP1P1PP1P/1B5R1/LNSGKGSNL b - 9 # gokigen_nakabisha_2
+lnsgkgsnl/7r1/ppppp1bpp/5pp2/7P1/2PP5/PP2PPP1P/1B5R1/LNSGKGSNL b - 9 # mukaibisha_1
+lnsgkg1nl/1r4sb1/p1ppp2pp/1p3pp2/9/2PP5/PPB1PPPPP/1R7/LNSGKGSNL b - 9 # mukaibisha_2
+lnsgk2nl/1r3sgb1/ppppp2pp/5pp2/9/2PP3P1/PP2PPP1P/1B3S1R1/LNSGKG1NL b - 9 # kakumichi_tome_1
+lns1kgsnl/1r2g2b1/p1ppp2pp/1p3pp2/9/2PP5/PP2PPPPP/1BGK3R1/LNS2GSNL b - 9 # yagura_kuzushi_1
+lnsgkgsnl/7b1/pppppp1pp/6r2/6pP1/2P6/PP1PPPP1P/1B4GR1/LNSGK1SNL b - 9 # gote_ishida_1

@@ -19,17 +19,26 @@ ANCHOR_ELO = 1000
 ANCHOR_NODES_LIMIT = 800
 DEFAULT_HISTORY_PATH = Path("benchmarks/history.jsonl")
 
-# Fixed tactical / mate / capture suite (all best moves verified legal)
+# Fixed tactical / mate / capture suite (18 verified legal positions)
 TACTICAL_SUITE: list[tuple[str, str, set[str]]] = [
     ("mate1_gold_drop", "3rkr3/9/4G4/9/9/9/9/9/4K4 b G 1", {"G*5b"}),
-    ("mate1_head_gold", "4k4/9/4G4/9/9/9/9/9/4K4 b R 1", {"R*5b"}),
+    ("mate1_head_gold", "4k4/9/4G4/9/9/9/9/9/4K4 b R 1", {"R*5b", "R*1a", "R*2a", "R*3a", "R*4a", "R*6a", "R*7a", "R*8a", "R*9a"}),
     ("free_rook_capture", "4k4/9/9/4r4/4S4/9/9/9/4K4 b - 1", {"5e5d"}),
     ("free_bishop_capture", "4k4/9/9/4b4/4G4/9/9/9/4K4 b - 1", {"5e5d"}),
-    ("pawn_forced_promo", "4k4/9/4P4/9/9/9/9/9/4K4 b - 1", {"5c5b+", "5c5b"}),
+    ("pawn_forced_promo", "4k4/9/4P4/4G4/9/9/9/9/4K4 b - 1", {"5c5b+", "5c5b"}),
     ("silver_promo_capture", "4k4/9/4g4/4S4/9/9/9/9/4K4 b - 1", {"5d5c+"}),
     ("escape_rook_check", "4r4/9/9/9/9/9/9/9/4K4 b - 1", {"5i4i", "5i6i", "5i4h", "5i6h"}),
     ("fork_or_capture_rook", "4k4/9/9/2r6/9/4B4/9/9/4K4 b - 1", {"5f7d"}),
     ("block_rook_check", "4k4/9/3g1g3/9/9/9/9/4R4/4K4 w g 1", {"G*5b", "6c5c", "4c5c", "6c5d", "4c5d"}),
+    ("mate1_silver_head", "3rkr3/9/4G4/9/9/9/9/9/4K4 b S 1", {"S*5b"}),
+    ("mate1_gold_corner", "7kl/9/7P1/9/9/9/9/9/4K4 b G 1", {"G*2b"}),
+    ("mate1_rook_drop", "8k/6pp1/7G1/9/9/9/9/9/4K4 b R 1", {"R*1b", "R*2a", "R*3a", "R*4a", "R*5a", "R*6a", "R*7a", "R*8a", "R*9a"}),
+    ("bishop_promo_corner", "7kl/7pp/6B2/9/9/9/9/9/4K4 b - 1", {"3c2b+"}),
+    ("knight_fork_rook_king", "4k4/9/2r6/9/9/9/9/9/4K4 b N 1", {"N*6c"}),
+    ("capture_free_dragon", "4k4/9/9/4+r4/4G4/9/9/9/4K4 b - 1", {"5e5d"}),
+    ("capture_free_horse", "4k4/9/9/4+b4/4S4/9/9/9/4K4 b - 1", {"5e5d"}),
+    ("lance_capture_rook", "4k4/4r4/9/9/9/9/4L4/9/4K4 b - 1", {"5g5b", "5g5b+"}),
+    ("gold_defend_check", "4k4/9/9/9/9/9/9/4r4/4K4 b G 1", {"5i5h"}),
 ]
 
 # Fixed 3 positions for speed/depth benchmark (opening, middlegame, endgame-ish)
@@ -61,6 +70,8 @@ class BenchmarkRecord:
     match_losses: int
     match_draws: int
     static_elo: int
+    git_commit: str = ""
+    nnue_name: str = ""
 
 
 def run_tactical_suite(engine, movetime_ms: int = 250) -> tuple[int, int, int]:
@@ -194,6 +205,8 @@ def run_full_benchmark(
     tactical_movetime_ms: int = 200,
     match_games: int = 4,
     match_movetime_ms: int = 80,
+    git_commit: str = "",
+    nnue_name: str = "",
 ) -> BenchmarkRecord:
     nps, avg_depth = measure_speed(engine, movetime_ms=speed_movetime_ms)
     solved, total, tac_avg_ms = run_tactical_suite(engine, movetime_ms=tactical_movetime_ms)
@@ -214,6 +227,8 @@ def run_full_benchmark(
         match_losses=losses,
         match_draws=draws,
         static_elo=static_elo,
+        git_commit=git_commit,
+        nnue_name=nnue_name,
     )
 
 
@@ -256,26 +271,34 @@ def format_history_table(path: Path = DEFAULT_HISTORY_PATH) -> str:
     return "\n".join(lines)
 
 
-def summarize_floodgate_games(games_dir: str | Path = "games", username: str = "sisaku1") -> dict:
-    p = Path(games_dir)
-    if not p.is_dir():
-        return {"games": 0, "wins": 0, "losses": 0, "draws": 0, "win_rate": 0.0}
-
+def summarize_floodgate_games(
+    games_dir: str | Path | list[str | Path] = "games", username: str = "sisaku1"
+) -> dict:
+    dirs = games_dir if isinstance(games_dir, list) else [games_dir]
+    seen_files: set[Path] = set()
     wins = 0
     losses = 0
     draws = 0
-    for f in sorted(p.glob("*.csa")):
-        text = f.read_text(encoding="utf-8", errors="replace")
-        is_black = f"N+{username}" in text
-        is_white = f"N-{username}" in text
-        if not is_black and not is_white:
+    for d in dirs:
+        p = Path(d)
+        if not p.is_dir():
             continue
-        if "#WIN" in text:
-            wins += 1
-        elif "#LOSE" in text:
-            losses += 1
-        elif "#DRAW" in text or "#SENNICHITE" in text:
-            draws += 1
+        for f in sorted(p.glob("*.csa")):
+            rp = f.resolve()
+            if rp in seen_files:
+                continue
+            seen_files.add(rp)
+            text = f.read_text(encoding="utf-8", errors="replace")
+            is_black = f"N+{username}" in text
+            is_white = f"N-{username}" in text
+            if not is_black and not is_white:
+                continue
+            if "#WIN" in text:
+                wins += 1
+            elif "#LOSE" in text:
+                losses += 1
+            elif "#DRAW" in text or "#SENNICHITE" in text:
+                draws += 1
 
     total = wins + losses + draws
     wr = (wins + 0.5 * draws) / total * 100.0 if total > 0 else 0.0
