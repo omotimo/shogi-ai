@@ -1,0 +1,2601 @@
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* ============================================================
+ * Constants (identical encoding to shogi_ai/constants.py)
+ * ============================================================ */
+#define BLACK 0
+#define WHITE 1
+
+#define EMPTY 0
+#define PAWN 1
+#define LANCE 2
+#define KNIGHT 3
+#define SILVER 4
+#define GOLD 5
+#define BISHOP 6
+#define ROOK 7
+#define KING 8
+#define PRO_PAWN 9
+#define PRO_LANCE 10
+#define PRO_KNIGHT 11
+#define PRO_SILVER 12
+#define HORSE 13
+#define DRAGON 14
+
+#define WHITE_FLAG 16
+#define PIECE_TYPE_MASK 15
+#define NUM_SQ 81
+#define DROP_OFFSET 80
+#define MOVE_NONE 0u
+
+#define INF 32000
+#define MATE_SCORE 30000
+#define MATE_THRESHOLD 29000
+
+#define TT_EXACT 0
+#define TT_LOWER 1
+#define TT_UPPER 2
+
+#define MAX_PLY 128
+#define MAX_HIST 1024
+#define MAX_MOVES 600
+#define MAX_THREADS 16
+
+/* Move encoding (same bit layout as Python) */
+static inline uint32_t encode_move(int from_sq, int to_sq, int promo, int piece, int cap) {
+    return (uint32_t)(to_sq | (from_sq << 7) | (promo << 14) | (piece << 15) | (cap << 20));
+}
+static inline int move_to_sq(uint32_t m) { return (int)(m & 0x7Fu); }
+static inline int move_from_sq(uint32_t m) { return (int)((m >> 7) & 0x7Fu); }
+static inline int move_is_drop(uint32_t m) { return move_from_sq(m) >= 81; }
+static inline int move_drop_pt(uint32_t m) { return move_from_sq(m) - DROP_OFFSET; }
+static inline int move_is_promote(uint32_t m) { return (int)((m >> 14) & 1u); }
+static inline int move_piece(uint32_t m) { return (int)((m >> 15) & 0x1Fu); }
+static inline int move_captured(uint32_t m) { return (int)((m >> 20) & 0x1Fu); }
+
+static inline int piece_type(int p) { return p & PIECE_TYPE_MASK; }
+static inline int piece_color(int p) { return p >> 4; }
+static inline int make_piece(int color, int pt) { return (color << 4) | pt; }
+
+static const int PROMOTE_MAP[16] = {
+    0, PRO_PAWN, PRO_LANCE, PRO_KNIGHT, PRO_SILVER, GOLD, HORSE, DRAGON, KING,
+    PRO_PAWN, PRO_LANCE, PRO_KNIGHT, PRO_SILVER, HORSE, DRAGON, 0
+};
+static const int UNPROMOTE_MAP[16] = {
+    0, PAWN, LANCE, KNIGHT, SILVER, GOLD, BISHOP, ROOK, KING,
+    PAWN, LANCE, KNIGHT, SILVER, BISHOP, ROOK, 0
+};
+static const int CAN_PROMOTE[16] = {
+    0, 1, 1, 1, 1, 0, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0
+};
+
+/* Base material values (centipawns) */
+static const int PIECE_VALUE[16] = {
+    0, 90, 320, 400, 520, 600, 850, 980, 15000,
+    540, 540, 550, 560, 1100, 1250, 0
+};
+static const int HAND_VALUE[8] = {
+    0, 108, 350, 435, 555, 630, 910, 1040
+};
+
+/* Tapered endgame bonuses (for pieces that become stronger/weaker in endgame) */
+static const int EG_VALUE[16] = {
+    0, 100, 300, 420, 540, 620, 820, 1020, 15000,
+    600, 580, 580, 590, 1150, 1320, 0
+};
+
+/* Shogi capture swing value: PIECE_VALUE[pt] + HAND_VALUE[UNPROMOTE_MAP[pt]] */
+static const int CAPTURE_VALUE[16] = {
+    0,
+    90 + 108,    /* PAWN */
+    320 + 350,   /* LANCE */
+    400 + 435,   /* KNIGHT */
+    520 + 555,   /* SILVER */
+    600 + 630,   /* GOLD */
+    850 + 910,   /* BISHOP */
+    980 + 1040,  /* ROOK */
+    15000,       /* KING */
+    540 + 108,   /* PRO_PAWN */
+    540 + 350,   /* PRO_LANCE */
+    550 + 435,   /* PRO_KNIGHT */
+    560 + 555,   /* PRO_SILVER */
+    1100 + 910,  /* HORSE */
+    1250 + 1040, /* DRAGON */
+    0
+};
+
+static const int PROMO_GAIN[16] = {
+    0, 450, 220, 150, 40, 0, 250, 270, 0,
+    0, 0, 0, 0, 0, 0, 0
+};
+
+/* ============================================================
+ * Precomputed Geometry & Zobrist Tables
+ * ============================================================ */
+typedef struct {
+    int count;
+    int sq[8];
+} StepList;
+
+typedef struct {
+    int count;
+    int sq[8];
+} Ray;
+
+typedef struct {
+    int count;
+    Ray ray[4];
+} RayList;
+
+static StepList PAWN_STEPS[2][NUM_SQ];
+static StepList KNIGHT_STEPS[2][NUM_SQ];
+static StepList SILVER_STEPS[2][NUM_SQ];
+static StepList GOLD_STEPS[2][NUM_SQ];
+static StepList KING_STEPS[2][NUM_SQ];
+static StepList ORTHO_STEPS[2][NUM_SQ];
+static StepList DIAG_STEPS[2][NUM_SQ];
+
+static StepList ATT_PAWN_FROM[2][NUM_SQ];
+static StepList ATT_KNIGHT_FROM[2][NUM_SQ];
+static StepList ATT_SILVER_FROM[2][NUM_SQ];
+static StepList ATT_GOLD_FROM[2][NUM_SQ];
+
+static RayList BISHOP_RAYS[NUM_SQ];
+static RayList ROOK_RAYS[NUM_SQ];
+static Ray LANCE_RAYS[2][NUM_SQ];
+
+static int IN_PROMO_ZONE[2][9];
+static int FLIP_SQ[NUM_SQ];
+
+static uint64_t ZOBRIST_TURN;
+static uint64_t ZOBRIST_BOARD[32][NUM_SQ];
+static uint64_t ZOBRIST_HAND[2][8][19];
+
+static int LMR_TABLE[64][64];
+static int BOARD_SCORE_MG[32][NUM_SQ];
+static int BOARD_SCORE_EG[32][NUM_SQ];
+
+static int DIST_CHEBY[NUM_SQ][NUM_SQ];
+
+static uint64_t xorshift64_state = 0x202604019E3779B9ULL;
+static uint64_t next_rand64(void) {
+    uint64_t x = xorshift64_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    xorshift64_state = x;
+    return x;
+}
+
+static void build_step(StepList table[2][NUM_SQ], const int (*dirs)[2], int ndirs) {
+    for (int color = 0; color < 2; color++) {
+        int sign = (color == BLACK) ? 1 : -1;
+        for (int sq = 0; sq < NUM_SQ; sq++) {
+            int f = sq % 9, r = sq / 9;
+            int cnt = 0;
+            for (int d = 0; d < ndirs; d++) {
+                int nf = f + dirs[d][0] * sign;
+                int nr = r + dirs[d][1] * sign;
+                if (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+                    table[color][sq].sq[cnt++] = nr * 9 + nf;
+                }
+            }
+            table[color][sq].count = cnt;
+        }
+    }
+}
+
+static void build_rays(RayList table[NUM_SQ], const int (*dirs)[2], int ndirs) {
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int f = sq % 9, r = sq / 9;
+        int rcnt = 0;
+        for (int d = 0; d < ndirs; d++) {
+            int nf = f + dirs[d][0];
+            int nr = r + dirs[d][1];
+            int scnt = 0;
+            while (nf >= 0 && nf < 9 && nr >= 0 && nr < 9) {
+                table[sq].ray[rcnt].sq[scnt++] = nr * 9 + nf;
+                nf += dirs[d][0];
+                nr += dirs[d][1];
+            }
+            if (scnt > 0) {
+                table[sq].ray[rcnt].count = scnt;
+                rcnt++;
+            }
+        }
+        table[sq].count = rcnt;
+    }
+}
+
+static void init_tables(void) {
+    static const int pawn_d[1][2] = {{0, -1}};
+    static const int knight_d[2][2] = {{-1, -2}, {1, -2}};
+    static const int silver_d[5][2] = {{0, -1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    static const int gold_d[6][2] = {{0, -1}, {-1, -1}, {1, -1}, {-1, 0}, {1, 0}, {0, 1}};
+    static const int king_d[8][2] = {{0, -1}, {-1, -1}, {1, -1}, {-1, 0}, {1, 0}, {0, 1}, {-1, 1}, {1, 1}};
+    static const int ortho_d[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    static const int diag_d[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+
+    static const int att_pawn_d[1][2] = {{0, 1}};
+    static const int att_knight_d[2][2] = {{-1, 2}, {1, 2}};
+    static const int att_silver_d[5][2] = {{0, 1}, {-1, 1}, {1, 1}, {-1, -1}, {1, -1}};
+    static const int att_gold_d[6][2] = {{0, 1}, {-1, 1}, {1, 1}, {-1, 0}, {1, 0}, {0, -1}};
+
+    build_step(PAWN_STEPS, pawn_d, 1);
+    build_step(KNIGHT_STEPS, knight_d, 2);
+    build_step(SILVER_STEPS, silver_d, 5);
+    build_step(GOLD_STEPS, gold_d, 6);
+    build_step(KING_STEPS, king_d, 8);
+    build_step(ORTHO_STEPS, ortho_d, 4);
+    build_step(DIAG_STEPS, diag_d, 4);
+
+    build_step(ATT_PAWN_FROM, att_pawn_d, 1);
+    build_step(ATT_KNIGHT_FROM, att_knight_d, 2);
+    build_step(ATT_SILVER_FROM, att_silver_d, 5);
+    build_step(ATT_GOLD_FROM, att_gold_d, 6);
+
+    build_rays(BISHOP_RAYS, diag_d, 4);
+    build_rays(ROOK_RAYS, ortho_d, 4);
+
+    for (int color = 0; color < 2; color++) {
+        int dr = (color == BLACK) ? -1 : 1;
+        for (int sq = 0; sq < NUM_SQ; sq++) {
+            int f = sq % 9, r = sq / 9;
+            int cnt = 0;
+            int nr = r + dr;
+            while (nr >= 0 && nr < 9) {
+                LANCE_RAYS[color][sq].sq[cnt++] = nr * 9 + f;
+                nr += dr;
+            }
+            LANCE_RAYS[color][sq].count = cnt;
+        }
+    }
+
+    for (int r = 0; r < 9; r++) {
+        IN_PROMO_ZONE[BLACK][r] = (r <= 2);
+        IN_PROMO_ZONE[WHITE][r] = (r >= 6);
+    }
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        FLIP_SQ[sq] = 80 - sq;
+        int f1 = sq % 9, r1 = sq / 9;
+        for (int sq2 = 0; sq2 < NUM_SQ; sq2++) {
+            int df = abs(f1 - (sq2 % 9));
+            int dr = abs(r1 - (sq2 / 9));
+            DIST_CHEBY[sq][sq2] = (df > dr) ? df : dr;
+        }
+    }
+
+    /* Zobrist */
+    ZOBRIST_TURN = next_rand64();
+    for (int p = 1; p < 32; p++) {
+        if (p == 15 || p == 16) continue;
+        for (int sq = 0; sq < NUM_SQ; sq++) {
+            ZOBRIST_BOARD[p][sq] = next_rand64();
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        for (int pt = 1; pt < 8; pt++) {
+            ZOBRIST_HAND[c][pt][0] = 0ULL;
+            for (int cnt = 1; cnt < 19; cnt++) {
+                ZOBRIST_HAND[c][pt][cnt] = next_rand64();
+            }
+        }
+    }
+
+    /* LMR table */
+    for (int d = 0; d < 64; d++) {
+        for (int m = 0; m < 64; m++) {
+            if (d >= 3 && m >= 2) {
+                LMR_TABLE[d][m] = (int)(0.75 + log((double)d) * log((double)m) / 2.25);
+            } else {
+                LMR_TABLE[d][m] = 0;
+            }
+        }
+    }
+
+    /* Tapered Piece-Square Tables (Black perspective) */
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int r = sq / 9;
+        int f = sq % 9;
+        int cdist = abs(f - 4);
+        int adv = 8 - r;
+
+        int pst_mg[15] = {0};
+        int pst_eg[15] = {0};
+
+        pst_mg[PAWN] = adv * 6 + (2 - (cdist < 2 ? cdist : 2)) * 3 + (r == 0 ? -40 : 0);
+        pst_eg[PAWN] = adv * 10 + (r == 0 ? -40 : 0);
+
+        pst_mg[LANCE] = adv * 3 + (r == 8 ? 6 : 0);
+        pst_eg[LANCE] = adv * 5;
+
+        pst_mg[KNIGHT] = (4 - cdist) * 8 + ((r >= 2 && r <= 6) ? adv * 6 : -12);
+        pst_eg[KNIGHT] = (4 - cdist) * 6 + ((r >= 2 && r <= 5) ? adv * 7 : -10);
+
+        pst_mg[SILVER] = adv * 6 + (4 - cdist) * 7 + ((r >= 6 && r <= 7 && (f == 1 || f == 2 || f == 6 || f == 7)) ? 14 : 0);
+        pst_eg[SILVER] = adv * 8 + (4 - cdist) * 5;
+
+        pst_mg[GOLD] = (4 - cdist) * 5 + ((r >= 6 && r <= 8) ? 16 : adv * 4);
+        pst_eg[GOLD] = (4 - cdist) * 4 + adv * 6;
+
+        pst_mg[BISHOP] = (4 - cdist) * 9 + (4 - abs(r - 4)) * 7;
+        pst_eg[BISHOP] = (4 - cdist) * 7 + (4 - abs(r - 4)) * 5;
+
+        pst_mg[ROOK] = (4 - cdist) * 4 + (r <= 2 ? 22 : adv * 3);
+        pst_eg[ROOK] = (4 - cdist) * 4 + (r <= 2 ? 28 : adv * 4);
+
+        pst_mg[PRO_PAWN] = adv * 11 + (4 - cdist) * 6;
+        pst_eg[PRO_PAWN] = adv * 14 + (4 - cdist) * 5;
+        pst_mg[PRO_LANCE] = adv * 9 + (4 - cdist) * 5;
+        pst_eg[PRO_LANCE] = adv * 11 + (4 - cdist) * 5;
+        pst_mg[PRO_KNIGHT] = adv * 9 + (4 - cdist) * 5;
+        pst_eg[PRO_KNIGHT] = adv * 11 + (4 - cdist) * 5;
+        pst_mg[PRO_SILVER] = adv * 9 + (4 - cdist) * 5;
+        pst_eg[PRO_SILVER] = adv * 11 + (4 - cdist) * 5;
+
+        pst_mg[HORSE] = (4 - cdist) * 11 + (4 - abs(r - 4)) * 8 + (r <= 2 ? 18 : 0);
+        pst_eg[HORSE] = (4 - cdist) * 9 + (4 - abs(r - 4)) * 7 + (r <= 2 ? 22 : 0);
+        pst_mg[DRAGON] = (4 - cdist) * 8 + (r <= 2 ? 28 : adv * 5);
+        pst_eg[DRAGON] = (4 - cdist) * 8 + (r <= 2 ? 32 : adv * 6);
+
+        int k_file = (f == 1 || f == 2 || f == 6 || f == 7) ? 24 : ((f == 0 || f == 8) ? 10 : -14);
+        int k_rank = (r == 7) ? 26 : ((r == 8) ? 20 : ((r == 6) ? 2 : -18));
+        pst_mg[KING] = k_file + k_rank;
+        pst_eg[KING] = ((r >= 5 && r <= 7) ? 10 : -6) + (4 - cdist) * 2;
+
+        for (int pt = 1; pt <= 14; pt++) {
+            int mg = PIECE_VALUE[pt] + pst_mg[pt];
+            int eg = EG_VALUE[pt] + pst_eg[pt];
+            BOARD_SCORE_MG[pt][sq] = mg;
+            BOARD_SCORE_EG[pt][sq] = eg;
+            BOARD_SCORE_MG[WHITE_FLAG | pt][FLIP_SQ[sq]] = -mg;
+            BOARD_SCORE_EG[WHITE_FLAG | pt][FLIP_SQ[sq]] = -eg;
+        }
+    }
+}
+
+/* ============================================================
+ * Board & Move Operations
+ * ============================================================ */
+typedef struct {
+    uint32_t move;
+    uint64_t prev_hash;
+    int8_t old_ksq_b;
+    int8_t old_ksq_w;
+    int8_t cap_hand_pt;
+    int8_t old_cap_cnt;
+} UndoEntry;
+
+typedef struct {
+    int8_t pieces[NUM_SQ];
+    int8_t hands[2][8];
+    int turn;
+    int king_sq[2];
+    uint64_t hash;
+    int ply;
+
+    int hist_len;
+    UndoEntry undo[MAX_HIST];
+    uint64_t hash_hist[MAX_HIST];
+    int8_t check_hist[MAX_HIST];
+} Board;
+
+static uint64_t compute_full_hash(const Board *b) {
+    uint64_t h = 0ULL;
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int p = b->pieces[sq];
+        if (p) h ^= ZOBRIST_BOARD[p][sq];
+    }
+    for (int c = 0; c < 2; c++) {
+        for (int pt = 1; pt < 8; pt++) {
+            int cnt = b->hands[c][pt];
+            if (cnt > 0 && cnt < 19) h ^= ZOBRIST_HAND[c][pt][cnt];
+        }
+    }
+    if (b->turn == WHITE) h ^= ZOBRIST_TURN;
+    return h;
+}
+
+static int is_square_attacked(const Board *b, int sq, int attacker) {
+    const int8_t *pieces = b->pieces;
+    int flag = (attacker == WHITE) ? WHITE_FLAG : 0;
+
+    int p_pawn = flag | PAWN;
+    const StepList *sl = &ATT_PAWN_FROM[attacker][sq];
+    for (int i = 0; i < sl->count; i++) {
+        if (pieces[sl->sq[i]] == p_pawn) return 1;
+    }
+
+    int p_knight = flag | KNIGHT;
+    sl = &ATT_KNIGHT_FROM[attacker][sq];
+    for (int i = 0; i < sl->count; i++) {
+        if (pieces[sl->sq[i]] == p_knight) return 1;
+    }
+
+    int p_silver = flag | SILVER;
+    sl = &ATT_SILVER_FROM[attacker][sq];
+    for (int i = 0; i < sl->count; i++) {
+        if (pieces[sl->sq[i]] == p_silver) return 1;
+    }
+
+    int p_gold = flag | GOLD;
+    int p_to = flag | PRO_PAWN;
+    int p_ny = flag | PRO_LANCE;
+    int p_nk = flag | PRO_KNIGHT;
+    int p_ng = flag | PRO_SILVER;
+    sl = &ATT_GOLD_FROM[attacker][sq];
+    for (int i = 0; i < sl->count; i++) {
+        int p = pieces[sl->sq[i]];
+        if (p == p_gold || p == p_to || p == p_ny || p == p_nk || p == p_ng) return 1;
+    }
+
+    int p_king = flag | KING;
+    int p_horse = flag | HORSE;
+    int p_dragon = flag | DRAGON;
+    sl = &KING_STEPS[attacker][sq];
+    for (int i = 0; i < sl->count; i++) {
+        int p = pieces[sl->sq[i]];
+        if (p == p_king || p == p_horse || p == p_dragon) return 1;
+    }
+
+    int p_bishop = flag | BISHOP;
+    const RayList *rl = &BISHOP_RAYS[sq];
+    for (int r = 0; r < rl->count; r++) {
+        const Ray *ray = &rl->ray[r];
+        for (int i = 0; i < ray->count; i++) {
+            int p = pieces[ray->sq[i]];
+            if (p) {
+                if (p == p_bishop || p == p_horse) return 1;
+                break;
+            }
+        }
+    }
+
+    int p_rook = flag | ROOK;
+    rl = &ROOK_RAYS[sq];
+    for (int r = 0; r < rl->count; r++) {
+        const Ray *ray = &rl->ray[r];
+        for (int i = 0; i < ray->count; i++) {
+            int p = pieces[ray->sq[i]];
+            if (p) {
+                if (p == p_rook || p == p_dragon) return 1;
+                break;
+            }
+        }
+    }
+
+    int p_lance = flag | LANCE;
+    int defender = attacker ^ 1;
+    const Ray *lray = &LANCE_RAYS[defender][sq];
+    for (int i = 0; i < lray->count; i++) {
+        int p = pieces[lray->sq[i]];
+        if (p) {
+            if (p == p_lance) return 1;
+            break;
+        }
+    }
+    return 0;
+}
+
+static inline int is_in_check(const Board *b, int color) {
+    int ksq = b->king_sq[color];
+    if (ksq < 0) return 0;
+    return is_square_attacked(b, ksq, color ^ 1);
+}
+
+static void make_move(Board *b, uint32_t m) {
+    int color = b->turn;
+    int opp = color ^ 1;
+    int from_sq = move_from_sq(m);
+    int to_sq = move_to_sq(m);
+    int promo = move_is_promote(m);
+    int p = move_piece(m);
+    int cap = move_captured(m);
+
+    UndoEntry *u = &b->undo[b->hist_len];
+    u->move = m;
+    u->prev_hash = b->hash;
+    u->old_ksq_b = (int8_t)b->king_sq[0];
+    u->old_ksq_w = (int8_t)b->king_sq[1];
+    u->cap_hand_pt = 0;
+    u->old_cap_cnt = 0;
+
+    uint64_t h = b->hash;
+
+    if (from_sq >= 81) {
+        int pt = from_sq - DROP_OFFSET;
+        int old_cnt = b->hands[color][pt];
+        b->hands[color][pt] = (int8_t)(old_cnt - 1);
+        h ^= ZOBRIST_HAND[color][pt][old_cnt] ^ ZOBRIST_HAND[color][pt][old_cnt - 1];
+        b->pieces[to_sq] = (int8_t)p;
+        h ^= ZOBRIST_BOARD[p][to_sq];
+    } else {
+        b->pieces[from_sq] = EMPTY;
+        h ^= ZOBRIST_BOARD[p][from_sq];
+        if (cap) {
+            h ^= ZOBRIST_BOARD[cap][to_sq];
+            int cpt = UNPROMOTE_MAP[cap & PIECE_TYPE_MASK];
+            int old_cnt = b->hands[color][cpt];
+            b->hands[color][cpt] = (int8_t)(old_cnt + 1);
+            h ^= ZOBRIST_HAND[color][cpt][old_cnt] ^ ZOBRIST_HAND[color][cpt][old_cnt + 1];
+            u->cap_hand_pt = (int8_t)cpt;
+            u->old_cap_cnt = (int8_t)old_cnt;
+        }
+        int placed = promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p;
+        b->pieces[to_sq] = (int8_t)placed;
+        h ^= ZOBRIST_BOARD[placed][to_sq];
+        if ((p & PIECE_TYPE_MASK) == KING) {
+            b->king_sq[color] = to_sq;
+        }
+    }
+
+    h ^= ZOBRIST_TURN;
+    b->turn = opp;
+    b->hash = h;
+    b->ply++;
+    b->hist_len++;
+    b->hash_hist[b->hist_len] = h;
+    b->check_hist[b->hist_len] = (int8_t)is_in_check(b, opp);
+}
+
+static void unmake_move(Board *b) {
+    b->hist_len--;
+    const UndoEntry *u = &b->undo[b->hist_len];
+    uint32_t m = u->move;
+    int color = b->turn ^ 1;
+    b->turn = color;
+    b->ply--;
+
+    int from_sq = move_from_sq(m);
+    int to_sq = move_to_sq(m);
+    int p = move_piece(m);
+    int cap = move_captured(m);
+
+    if (from_sq >= 81) {
+        int pt = from_sq - DROP_OFFSET;
+        b->pieces[to_sq] = EMPTY;
+        b->hands[color][pt]++;
+    } else {
+        b->pieces[from_sq] = (int8_t)p;
+        b->pieces[to_sq] = (int8_t)cap;
+        if (cap) {
+            b->hands[color][u->cap_hand_pt] = u->old_cap_cnt;
+        }
+    }
+
+    b->king_sq[0] = u->old_ksq_b;
+    b->king_sq[1] = u->old_ksq_w;
+    b->hash = u->prev_hash;
+}
+
+static void make_null_move(Board *b) {
+    UndoEntry *u = &b->undo[b->hist_len];
+    u->move = MOVE_NONE;
+    u->prev_hash = b->hash;
+    b->turn ^= 1;
+    b->hash ^= ZOBRIST_TURN;
+    b->ply++;
+    b->hist_len++;
+    b->hash_hist[b->hist_len] = b->hash;
+    b->check_hist[b->hist_len] = 0;
+}
+
+static void unmake_null_move(Board *b) {
+    b->hist_len--;
+    b->turn ^= 1;
+    b->hash = b->undo[b->hist_len].prev_hash;
+    b->ply--;
+}
+
+static inline void emit_board_move(
+    uint32_t *moves, int *count, int color, int from_sq, int to_sq,
+    int p, int pt, int cap, int captures_only
+) {
+    int to_r = to_sq / 9;
+    int from_r = from_sq / 9;
+    int can_promo = CAN_PROMOTE[pt] && (IN_PROMO_ZONE[color][to_r] || IN_PROMO_ZONE[color][from_r]);
+
+    if (can_promo) {
+        int must_promo = 0;
+        if (color == BLACK) {
+            if ((pt == PAWN || pt == LANCE) && to_r == 0) must_promo = 1;
+            else if (pt == KNIGHT && to_r <= 1) must_promo = 1;
+        } else {
+            if ((pt == PAWN || pt == LANCE) && to_r == 8) must_promo = 1;
+            else if (pt == KNIGHT && to_r >= 7) must_promo = 1;
+        }
+        moves[(*count)++] = encode_move(from_sq, to_sq, 1, p, cap);
+        if (!must_promo && (!captures_only || cap)) {
+            moves[(*count)++] = encode_move(from_sq, to_sq, 0, p, cap);
+        }
+    } else {
+        if (!captures_only || cap) {
+            moves[(*count)++] = encode_move(from_sq, to_sq, 0, p, cap);
+        }
+    }
+}
+
+static int gen_pseudo_legal(const Board *b, uint32_t *moves, int captures_only) {
+    int count = 0;
+    const int8_t *pieces = b->pieces;
+    int color = b->turn;
+    int my_flag = (color == WHITE) ? WHITE_FLAG : 0;
+    int opp_flag = (color == WHITE) ? 0 : WHITE_FLAG;
+    int empty_sqs[NUM_SQ];
+    int empty_cnt = 0;
+
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int p = pieces[sq];
+        if (p == EMPTY) {
+            if (!captures_only) empty_sqs[empty_cnt++] = sq;
+            continue;
+        }
+        if ((p & WHITE_FLAG) != my_flag) continue;
+        int pt = p & PIECE_TYPE_MASK;
+
+        const StepList *sl = NULL;
+        switch (pt) {
+            case PAWN: sl = &PAWN_STEPS[color][sq]; break;
+            case KNIGHT: sl = &KNIGHT_STEPS[color][sq]; break;
+            case SILVER: sl = &SILVER_STEPS[color][sq]; break;
+            case GOLD:
+            case PRO_PAWN:
+            case PRO_LANCE:
+            case PRO_KNIGHT:
+            case PRO_SILVER:
+                sl = &GOLD_STEPS[color][sq]; break;
+            case KING: sl = &KING_STEPS[color][sq]; break;
+            default: break;
+        }
+
+        if (sl != NULL) {
+            for (int i = 0; i < sl->count; i++) {
+                int to_sq = sl->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                    emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
+                }
+            }
+        } else if (pt == LANCE) {
+            const Ray *ray = &LANCE_RAYS[color][sq];
+            for (int i = 0; i < ray->count; i++) {
+                int to_sq = ray->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY) {
+                    emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+                } else {
+                    if ((tp & WHITE_FLAG) == opp_flag) {
+                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
+                    }
+                    break;
+                }
+            }
+        } else if (pt == BISHOP || pt == HORSE) {
+            const RayList *rl = &BISHOP_RAYS[sq];
+            for (int r = 0; r < rl->count; r++) {
+                const Ray *ray = &rl->ray[r];
+                for (int i = 0; i < ray->count; i++) {
+                    int to_sq = ray->sq[i];
+                    int tp = pieces[to_sq];
+                    if (tp == EMPTY) {
+                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+                    } else {
+                        if ((tp & WHITE_FLAG) == opp_flag) {
+                            emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (pt == HORSE) {
+                const StepList *os = &ORTHO_STEPS[color][sq];
+                for (int i = 0; i < os->count; i++) {
+                    int to_sq = os->sq[i];
+                    int tp = pieces[to_sq];
+                    if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                        if (!captures_only || tp) {
+                            moves[count++] = encode_move(sq, to_sq, 0, p, tp);
+                        }
+                    }
+                }
+            }
+        } else if (pt == ROOK || pt == DRAGON) {
+            const RayList *rl = &ROOK_RAYS[sq];
+            for (int r = 0; r < rl->count; r++) {
+                const Ray *ray = &rl->ray[r];
+                for (int i = 0; i < ray->count; i++) {
+                    int to_sq = ray->sq[i];
+                    int tp = pieces[to_sq];
+                    if (tp == EMPTY) {
+                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+                    } else {
+                        if ((tp & WHITE_FLAG) == opp_flag) {
+                            emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (pt == DRAGON) {
+                const StepList *ds = &DIAG_STEPS[color][sq];
+                for (int i = 0; i < ds->count; i++) {
+                    int to_sq = ds->sq[i];
+                    int tp = pieces[to_sq];
+                    if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                        if (!captures_only || tp) {
+                            moves[count++] = encode_move(sq, to_sq, 0, p, tp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!captures_only && empty_cnt > 0) {
+        const int8_t *hand = b->hands[color];
+        int has_pawn_file[9] = {0};
+        if (hand[PAWN] > 0) {
+            int my_pawn = my_flag | PAWN;
+            for (int sq = 0; sq < NUM_SQ; sq++) {
+                if (pieces[sq] == my_pawn) has_pawn_file[sq % 9] = 1;
+            }
+        }
+
+        for (int pt = PAWN; pt <= ROOK; pt++) {
+            if (hand[pt] <= 0) continue;
+            int p = my_flag | pt;
+            int drop_from = DROP_OFFSET + pt;
+            if (pt == PAWN) {
+                for (int i = 0; i < empty_cnt; i++) {
+                    int to_sq = empty_sqs[i];
+                    int r = to_sq / 9;
+                    if ((color == BLACK && r == 0) || (color == WHITE && r == 8)) continue;
+                    if (has_pawn_file[to_sq % 9]) continue;
+                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                }
+            } else if (pt == LANCE) {
+                for (int i = 0; i < empty_cnt; i++) {
+                    int to_sq = empty_sqs[i];
+                    int r = to_sq / 9;
+                    if ((color == BLACK && r == 0) || (color == WHITE && r == 8)) continue;
+                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                }
+            } else if (pt == KNIGHT) {
+                for (int i = 0; i < empty_cnt; i++) {
+                    int to_sq = empty_sqs[i];
+                    int r = to_sq / 9;
+                    if ((color == BLACK && r <= 1) || (color == WHITE && r >= 7)) continue;
+                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                }
+            } else {
+                for (int i = 0; i < empty_cnt; i++) {
+                    int to_sq = empty_sqs[i];
+                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                }
+            }
+        }
+    }
+    return count;
+}
+
+static inline void make_move_legality(Board *b, uint32_t m, int *cap_hand_pt, int *old_cap_cnt) {
+    int color = b->turn;
+    int from_sq = move_from_sq(m);
+    int to_sq = move_to_sq(m);
+    int promo = move_is_promote(m);
+    int p = move_piece(m);
+    int cap = move_captured(m);
+
+    if (from_sq >= 81) {
+        int pt = from_sq - DROP_OFFSET;
+        b->hands[color][pt]--;
+        b->pieces[to_sq] = (int8_t)p;
+    } else {
+        b->pieces[from_sq] = EMPTY;
+        if (cap) {
+            int cpt = UNPROMOTE_MAP[cap & PIECE_TYPE_MASK];
+            *cap_hand_pt = cpt;
+            *old_cap_cnt = b->hands[color][cpt];
+            b->hands[color][cpt]++;
+        }
+        b->pieces[to_sq] = (int8_t)(promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p);
+        if ((p & PIECE_TYPE_MASK) == KING) {
+            b->king_sq[color] = to_sq;
+        }
+    }
+    b->turn = color ^ 1;
+}
+
+static inline void unmake_move_legality(Board *b, uint32_t m, int old_ksq_b, int old_ksq_w, int cap_hand_pt, int old_cap_cnt) {
+    int color = b->turn ^ 1;
+    b->turn = color;
+    int from_sq = move_from_sq(m);
+    int to_sq = move_to_sq(m);
+    int p = move_piece(m);
+    int cap = move_captured(m);
+
+    if (from_sq >= 81) {
+        b->pieces[to_sq] = EMPTY;
+        b->hands[color][from_sq - DROP_OFFSET]++;
+    } else {
+        b->pieces[from_sq] = (int8_t)p;
+        b->pieces[to_sq] = (int8_t)cap;
+        if (cap) {
+            b->hands[color][cap_hand_pt] = (int8_t)old_cap_cnt;
+        }
+    }
+    b->king_sq[0] = old_ksq_b;
+    b->king_sq[1] = old_ksq_w;
+}
+
+static inline int is_aligned_with(int sq, int ksq) {
+    if (ksq < 0) return 0;
+    int df = (sq % 9) - (ksq % 9);
+    int dr = (sq / 9) - (ksq / 9);
+    return (df == 0 || dr == 0 || df == dr || df == -dr);
+}
+
+static int has_legal_move(Board *b) {
+    uint32_t pseudo[MAX_MOVES];
+    int n = gen_pseudo_legal(b, pseudo, 0);
+    int color = b->turn;
+    int opp = color ^ 1;
+    int my_ksq = b->king_sq[color];
+    int opp_ksq = b->king_sq[opp];
+    int in_chk = is_in_check(b, color);
+    int old_kb = b->king_sq[0], old_kw = b->king_sq[1];
+
+    for (int i = 0; i < n; i++) {
+        uint32_t m = pseudo[i];
+        int from_sq = move_from_sq(m);
+        int is_drop = (from_sq >= 81);
+        int is_pdrop = is_drop && (from_sq - DROP_OFFSET == PAWN);
+        int to_sq = move_to_sq(m);
+        int pdrop_front = is_pdrop && opp_ksq >= 0 &&
+            ((color == BLACK && to_sq == opp_ksq + 9) || (color == WHITE && to_sq == opp_ksq - 9));
+
+        if (!in_chk) {
+            if (is_drop) {
+                if (!pdrop_front) return 1;
+            } else if (from_sq != my_ksq && !is_aligned_with(from_sq, my_ksq)) {
+                return 1;
+            }
+        }
+
+        int chp = 0, occ = 0;
+        make_move_legality(b, m, &chp, &occ);
+        int illegal = is_in_check(b, color);
+        if (!illegal && pdrop_front) {
+            if (!has_legal_move(b)) illegal = 1;
+        }
+        unmake_move_legality(b, m, old_kb, old_kw, chp, occ);
+        if (!illegal) return 1;
+    }
+    return 0;
+}
+
+static int gen_legal_moves(Board *b, uint32_t *out_moves, int captures_only) {
+    uint32_t pseudo[MAX_MOVES];
+    int n = gen_pseudo_legal(b, pseudo, captures_only);
+    int legal_cnt = 0;
+    int color = b->turn;
+    int opp = color ^ 1;
+    int my_ksq = b->king_sq[color];
+    int opp_ksq = b->king_sq[opp];
+    int in_chk = is_in_check(b, color);
+    int old_kb = b->king_sq[0], old_kw = b->king_sq[1];
+
+    for (int i = 0; i < n; i++) {
+        uint32_t m = pseudo[i];
+        int from_sq = move_from_sq(m);
+        int is_drop = (from_sq >= 81);
+        int is_pdrop = is_drop && (from_sq - DROP_OFFSET == PAWN);
+        int to_sq = move_to_sq(m);
+        int pdrop_front = is_pdrop && opp_ksq >= 0 &&
+            ((color == BLACK && to_sq == opp_ksq + 9) || (color == WHITE && to_sq == opp_ksq - 9));
+
+        if (!in_chk) {
+            if (is_drop) {
+                if (!pdrop_front) {
+                    out_moves[legal_cnt++] = m;
+                    continue;
+                }
+            } else if (from_sq != my_ksq && !is_aligned_with(from_sq, my_ksq)) {
+                out_moves[legal_cnt++] = m;
+                continue;
+            }
+        }
+
+        int chp = 0, occ = 0;
+        make_move_legality(b, m, &chp, &occ);
+        if (!is_in_check(b, color)) {
+            int uchifuzume = 0;
+            if (pdrop_front) {
+                if (!has_legal_move(b)) uchifuzume = 1;
+            }
+            if (!uchifuzume) {
+                out_moves[legal_cnt++] = m;
+            }
+        }
+        unmake_move_legality(b, m, old_kb, old_kw, chp, occ);
+    }
+    return legal_cnt;
+}
+
+static int is_sennichite(const Board *b) {
+    int n = b->hist_len + 1;
+    if (n < 13) return 0;
+    uint64_t cur_h = b->hash;
+    int count = 1;
+    int first_idx = b->hist_len;
+    for (int i = b->hist_len - 2; i >= 0; i -= 2) {
+        if (b->hash_hist[i] == cur_h) {
+            count++;
+            first_idx = i;
+            if (count >= 4) break;
+        }
+    }
+    if (count < 4) return 0;
+    int my_chk_all = 1, opp_chk_all = 1;
+    for (int i = first_idx; i <= b->hist_len; i += 2) {
+        if (!b->check_hist[i]) my_chk_all = 0;
+    }
+    for (int i = first_idx + 1; i <= b->hist_len; i += 2) {
+        if (!b->check_hist[i]) opp_chk_all = 0;
+    }
+    if (my_chk_all && !opp_chk_all) return 3;
+    if (opp_chk_all && !my_chk_all) return 2;
+    return 1;
+}
+
+/* ============================================================
+ * Enhanced Tapered Evaluator (Attack Map + Castles + Hanging + Files)
+ * ============================================================ */
+static const uint8_t PIECE_TIER[16] = {
+    0, 1, 3, 4, 5, 6, 7, 8, 9,
+    2, 5, 5, 5, 8, 9, 0
+};
+
+static const int HANGING_PEN[16] = {
+    0, 6, 14, 16, 20, 22, 30, 34, 0,
+    18, 20, 20, 20, 32, 36, 0
+};
+
+static const int THREAT_PEN[16] = {
+    0, 4, 14, 18, 24, 26, 38, 42, 0,
+    22, 24, 24, 24, 42, 46, 0
+};
+
+static inline int rel_sq(int color, int rf, int ff) {
+    return (color == BLACK) ? (rf * 9 + ff) : ((8 - rf) * 9 + (8 - ff));
+}
+
+static inline int is_gold_like_pt(int pt) {
+    return (pt == GOLD || pt == PRO_PAWN || pt == PRO_LANCE || pt == PRO_KNIGHT || pt == PRO_SILVER);
+}
+
+static inline int has_my_pt(const int8_t *pieces, int color, int rf, int ff, int pt) {
+    int p = pieces[rel_sq(color, rf, ff)];
+    return (p == make_piece(color, pt));
+}
+
+static inline int has_my_gold(const int8_t *pieces, int color, int rf, int ff) {
+    int p = pieces[rel_sq(color, rf, ff)];
+    if (!p || (p >> 4) != color) return 0;
+    return is_gold_like_pt(p & PIECE_TYPE_MASK);
+}
+
+static int eval_castle_shape(const int8_t *pieces, int color, int ksq) {
+    int kr = (color == BLACK) ? (ksq / 9) : (8 - ksq / 9);
+    if (kr < 6) return 0;
+    int kf = (color == BLACK) ? (ksq % 9) : (8 - ksq % 9);
+    int best = 0;
+
+    for (int side = 0; side < 2; side++) {
+        int mkf = side ? (8 - kf) : kf;
+        /* Macro-friendly lambda via inline helper expressions */
+        #define MF(x) (side ? (8 - (x)) : (x))
+
+        /* 1. Yagura (矢倉): K around 8h/7i/8i/8g */
+        if (kr >= 6 && kr <= 8 && mkf >= 1 && mkf <= 2) {
+            int sc = 0;
+            int s7g = has_my_pt(pieces, color, 6, MF(2), SILVER);
+            int g7h = has_my_gold(pieces, color, 7, MF(2));
+            int g6g = has_my_gold(pieces, color, 6, MF(3));
+            if (s7g) sc += 20;
+            if (g7h) sc += 20;
+            if (g6g) sc += 20;
+            if (s7g && g7h && g6g) sc += 26;
+            if (has_my_pt(pieces, color, 5, MF(2), PAWN)) sc += 7;
+            if (has_my_pt(pieces, color, 6, MF(1), PAWN)) sc += 7;
+            if (has_my_pt(pieces, color, 5, MF(3), PAWN)) sc += 5;
+            if (sc > best) best = sc;
+        }
+
+        /* 2. Mino / High Mino / Katamino (美濃 / 高美濃 / 片美濃): K around 8h/8i/7i (or mirrored 2h/2i/3i) */
+        if (kr >= 7 && kr <= 8 && mkf >= 1 && mkf <= 2) {
+            int sc = 0;
+            int s7h = has_my_pt(pieces, color, 7, MF(2), SILVER);
+            int g6i = has_my_gold(pieces, color, 8, MF(3));
+            int g6h = has_my_gold(pieces, color, 7, MF(3));
+            int g6g = has_my_gold(pieces, color, 6, MF(3));
+            int g5h = has_my_gold(pieces, color, 7, MF(4));
+            if (s7h) sc += 20;
+            if (g6i) sc += 20;
+            else if (g6g) sc += 18;
+            else if (g6h) sc += 15;
+            if (g5h) sc += 20;
+            if (s7h && g5h && (g6i || g6g || g6h)) sc += 28;
+            else if (s7h && (g6i || g6g || g5h)) sc += 12;
+            if (has_my_pt(pieces, color, 6, MF(1), PAWN)) sc += 6;
+            if (has_my_pt(pieces, color, 6, MF(2), PAWN)) sc += 6;
+            if (sc > best) best = sc;
+        }
+
+        /* 3. Anaguma (穴熊): K at 9i/8i/9h (mirrored 1i/2i/1h) */
+        if (kr >= 7 && kr <= 8 && mkf <= 1) {
+            int sc = 0;
+            int l9h = has_my_pt(pieces, color, 7, MF(0), LANCE);
+            int s8h = has_my_pt(pieces, color, 7, MF(1), SILVER) || has_my_pt(pieces, color, 8, MF(1), SILVER);
+            int g_cnt = has_my_gold(pieces, color, 7, MF(2)) + has_my_gold(pieces, color, 8, MF(2)) +
+                        has_my_gold(pieces, color, 7, MF(1)) + has_my_gold(pieces, color, 6, MF(2));
+            if (kr == 8 && mkf == 0) sc += 16;
+            if (l9h) sc += 18;
+            if (s8h) sc += 24;
+            sc += (g_cnt >= 2 ? 42 : g_cnt * 18);
+            if (kr == 8 && mkf == 0 && l9h && s8h && g_cnt >= 2) sc += 36;
+            if (sc > best) best = sc;
+        }
+
+        #undef MF
+    }
+
+    /* 4. Gangi (雁木) */
+    if (kr >= 7 && kr <= 8 && kf >= 2 && kf <= 4) {
+        int sc = 0;
+        int s6g = has_my_pt(pieces, color, 6, 3, SILVER);
+        int s4g = has_my_pt(pieces, color, 6, 5, SILVER);
+        int g7h = has_my_gold(pieces, color, 7, 2);
+        int g5h = has_my_gold(pieces, color, 7, 4);
+        if (s6g) sc += 15;
+        if (s4g) sc += 15;
+        if (g7h) sc += 14;
+        if (g5h) sc += 14;
+        if (s6g && s4g && g7h && g5h) sc += 20;
+        if (has_my_pt(pieces, color, 5, 3, PAWN)) sc += 5;
+        if (has_my_pt(pieces, color, 5, 4, PAWN)) sc += 5;
+        if (has_my_pt(pieces, color, 5, 5, PAWN)) sc += 5;
+        if (sc > best) best = sc;
+    }
+
+    return best;
+}
+
+static inline void mark_atk(uint8_t *ac, uint8_t *am, int to_sq, uint8_t tier) {
+    ac[to_sq]++;
+    if (tier < am[to_sq]) am[to_sq] = tier;
+}
+
+static int evaluate(const Board *b) {
+    int mg = 0, eg = 0;
+    int phase = 0; /* max 24 */
+    const int8_t *pieces = b->pieces;
+
+    int b_ksq = b->king_sq[BLACK];
+    int w_ksq = b->king_sq[WHITE];
+    const int *dist_to_k[2] = {
+        (w_ksq >= 0) ? DIST_CHEBY[w_ksq] : NULL, /* for BLACK attacker -> WHITE king */
+        (b_ksq >= 0) ? DIST_CHEBY[b_ksq] : NULL  /* for WHITE attacker -> BLACK king */
+    };
+
+    uint8_t atk_cnt[2][NUM_SQ];
+    uint8_t atk_min[2][NUM_SQ];
+    memset(atk_cnt, 0, sizeof(atk_cnt));
+    memset(atk_min, 255, sizeof(atk_min));
+
+    uint8_t pawn_file[2][9] = {{0}};
+    int8_t pawn_best_r[2][9];
+    for (int f = 0; f < 9; f++) {
+        pawn_best_r[BLACK][f] = 9;
+        pawn_best_r[WHITE][f] = -1;
+    }
+
+    int occ_sq[44];
+    int occ_cnt = 0;
+    int rsq[2][4];
+    int rcnt[2] = {0, 0};
+    int def_sq[2][12];
+    int def_cnt[2] = {0, 0};
+
+    int b_atk_weight = 0, b_atk_cnt = 0;
+    int w_atk_weight = 0, w_atk_cnt = 0;
+
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int p = pieces[sq];
+        if (!p) continue;
+        mg += BOARD_SCORE_MG[p][sq];
+        eg += BOARD_SCORE_EG[p][sq];
+
+        int pt = p & PIECE_TYPE_MASK;
+        int color = p >> 4;
+        if (pt != KING && occ_cnt < 44) occ_sq[occ_cnt++] = sq;
+
+        const int *dk_opp = dist_to_k[color];
+        const int *dk_my = dist_to_k[color ^ 1];
+        uint8_t tier = PIECE_TIER[pt];
+        uint8_t *ac = atk_cnt[color];
+        uint8_t *am = atk_min[color];
+        int f = sq % 9;
+        int r = sq / 9;
+
+        /* Phase accumulation */
+        if (pt == ROOK || pt == DRAGON || pt == BISHOP || pt == HORSE) phase += 3;
+        else if (pt == GOLD || pt == SILVER || pt == PRO_PAWN || pt == PRO_LANCE || pt == PRO_KNIGHT || pt == PRO_SILVER) phase += 1;
+
+        /* Pawn file stats */
+        if (pt == PAWN) {
+            pawn_file[color][f]++;
+            if (color == BLACK && r < pawn_best_r[BLACK][f]) pawn_best_r[BLACK][f] = (int8_t)r;
+            else if (color == WHITE && r > pawn_best_r[WHITE][f]) pawn_best_r[WHITE][f] = (int8_t)r;
+        }
+
+        /* Record golds/silvers near own king for connectivity */
+        if (dk_my != NULL && (pt == GOLD || pt == SILVER || pt == PRO_PAWN || pt == PRO_LANCE || pt == PRO_KNIGHT || pt == PRO_SILVER)) {
+            if (dk_my[sq] <= 2 && def_cnt[color] < 12) {
+                def_sq[color][def_cnt[color]++] = sq;
+            }
+        }
+
+        /* Attack map + mobility + slider rays into enemy king zone */
+        int ray_kz_hit = 0;
+        const StepList *sl = NULL;
+        switch (pt) {
+            case PAWN: sl = &PAWN_STEPS[color][sq]; break;
+            case KNIGHT: sl = &KNIGHT_STEPS[color][sq]; break;
+            case SILVER: sl = &SILVER_STEPS[color][sq]; break;
+            case GOLD:
+            case PRO_PAWN:
+            case PRO_LANCE:
+            case PRO_KNIGHT:
+            case PRO_SILVER:
+                sl = &GOLD_STEPS[color][sq]; break;
+            case KING: sl = &KING_STEPS[color][sq]; break;
+            default: break;
+        }
+
+        if (sl != NULL) {
+            for (int i = 0; i < sl->count; i++) {
+                mark_atk(ac, am, sl->sq[i], tier);
+            }
+        } else if (pt == LANCE) {
+            const Ray *ray = &LANCE_RAYS[color][sq];
+            for (int i = 0; i < ray->count; i++) {
+                int ts = ray->sq[i];
+                mark_atk(ac, am, ts, tier);
+                if (dk_opp && dk_opp[ts] <= 1) ray_kz_hit = 1;
+                if (pieces[ts]) break;
+            }
+        } else if (pt == BISHOP || pt == HORSE) {
+            int mob = 0;
+            const RayList *rl = &BISHOP_RAYS[sq];
+            for (int ri = 0; ri < rl->count; ri++) {
+                const Ray *ray = &rl->ray[ri];
+                for (int i = 0; i < ray->count; i++) {
+                    int ts = ray->sq[i];
+                    mob++;
+                    mark_atk(ac, am, ts, tier);
+                    if (dk_opp && dk_opp[ts] <= 1) ray_kz_hit = 1;
+                    if (pieces[ts]) break;
+                }
+            }
+            if (pt == HORSE) {
+                const StepList *os = &ORTHO_STEPS[color][sq];
+                for (int i = 0; i < os->count; i++) {
+                    mark_atk(ac, am, os->sq[i], tier);
+                }
+            }
+            int bonus = mob * 3;
+            if (color == BLACK) { mg += bonus; eg += bonus; }
+            else { mg -= bonus; eg -= bonus; }
+        } else if (pt == ROOK || pt == DRAGON) {
+            if (rcnt[color] < 4) rsq[color][rcnt[color]++] = sq;
+            int mob = 0;
+            const RayList *rl = &ROOK_RAYS[sq];
+            for (int ri = 0; ri < rl->count; ri++) {
+                const Ray *ray = &rl->ray[ri];
+                for (int i = 0; i < ray->count; i++) {
+                    int ts = ray->sq[i];
+                    mob++;
+                    mark_atk(ac, am, ts, tier);
+                    if (dk_opp && dk_opp[ts] <= 1) ray_kz_hit = 1;
+                    if (pieces[ts]) break;
+                }
+            }
+            if (pt == DRAGON) {
+                const StepList *ds = &DIAG_STEPS[color][sq];
+                for (int i = 0; i < ds->count; i++) {
+                    mark_atk(ac, am, ds->sq[i], tier);
+                }
+            }
+            int bonus = mob * 3;
+            if (color == BLACK) { mg += bonus; eg += bonus; }
+            else { mg -= bonus; eg -= bonus; }
+        }
+
+        /* Attack proximity & ray threat to enemy king */
+        if (dk_opp != NULL && pt != KING) {
+            int dist = dk_opp[sq];
+            int w = 0;
+            if (pt == DRAGON) w = 15;
+            else if (pt == HORSE) w = 13;
+            else if (pt == ROOK || pt == BISHOP) w = 9;
+            else if (is_gold_like_pt(pt)) w = 7;
+            else if (pt == SILVER) w = 6;
+            else if (pt == KNIGHT) w = 5;
+            else if (pt == PAWN || pt == LANCE) w = 2;
+
+            int prox = 0;
+            if (dist <= 3) {
+                prox = (4 - dist) * w;
+                if (dist <= 2 && w >= 5) {
+                    if (color == BLACK) b_atk_cnt++;
+                    else w_atk_cnt++;
+                }
+            }
+            if (ray_kz_hit && w >= 2) {
+                prox += (pt == DRAGON || pt == HORSE) ? 20 : ((pt == ROOK || pt == BISHOP) ? 14 : 6);
+                if (dist > 2 && (pt == ROOK || pt == BISHOP || pt == DRAGON || pt == HORSE)) {
+                    if (color == BLACK) b_atk_cnt++;
+                    else w_atk_cnt++;
+                }
+            }
+            if (prox) {
+                if (color == BLACK) b_atk_weight += prox;
+                else w_atk_weight += prox;
+            }
+        }
+    }
+
+    /* Second pass over occupied non-king squares only: hanging pieces, threats, passed pawns */
+    for (int oi = 0; oi < occ_cnt; oi++) {
+        int sq = occ_sq[oi];
+        int p = pieces[sq];
+        int pt = p & PIECE_TYPE_MASK;
+        int color = p >> 4;
+        int opp = color ^ 1;
+        int f = sq % 9;
+        int r = sq / 9;
+        int adv = (color == BLACK) ? (8 - r) : r;
+
+        int d_cnt = atk_cnt[color][sq];
+        int a_cnt = atk_cnt[opp][sq];
+        int pen_mg = 0, pen_eg = 0;
+
+        /* Hanging (undefended) piece penalty */
+        if (d_cnt == 0 && (pt != PAWN || adv >= 4)) {
+            int hp = HANGING_PEN[pt];
+            pen_mg += hp;
+            pen_eg += hp * 3 / 4;
+            if (a_cnt > 0) {
+                /* Attacked and completely undefended! */
+                int ap = THREAT_PEN[pt] / 2 + 8;
+                pen_mg += ap;
+                pen_eg += ap;
+            }
+        } else if (a_cnt > 0 && atk_min[opp][sq] < PIECE_TIER[pt]) {
+            /* Threatened by a strictly cheaper piece */
+            int tp = THREAT_PEN[pt] / 2;
+            pen_mg += tp;
+            pen_eg += tp;
+        }
+
+        if (pen_mg || pen_eg) {
+            if (color == BLACK) { mg -= pen_mg; eg -= pen_eg; }
+            else { mg += pen_mg; eg += pen_eg; }
+        }
+
+        /* Passed/advanced pawn threat on file with no enemy pawn ahead */
+        if (pt == PAWN && adv >= 4) {
+            int blocked_by_pawn;
+            if (color == BLACK) {
+                blocked_by_pawn = (pawn_file[WHITE][f] > 0 && pawn_best_r[WHITE][f] < r);
+            } else {
+                blocked_by_pawn = (pawn_file[BLACK][f] > 0 && pawn_best_r[BLACK][f] > r);
+            }
+            if (!blocked_by_pawn) {
+                int pb_mg = (adv - 3) * 6;
+                int pb_eg = (adv - 3) * 14;
+                if (color == BLACK) { mg += pb_mg; eg += pb_eg; }
+                else { mg -= pb_mg; eg -= pb_eg; }
+            }
+        }
+    }
+
+    /* Rook open / semi-open file bonus & alignment with enemy king (file + rank) */
+    for (int c = 0; c < 2; c++) {
+        int opp = c ^ 1;
+        int opp_ksq = b->king_sq[opp];
+        int opp_kf = (opp_ksq >= 0) ? (opp_ksq % 9) : -1;
+        int opp_kr = (opp_ksq >= 0) ? (opp_ksq / 9) : -1;
+        int r_mg = 0, r_eg = 0;
+        for (int i = 0; i < rcnt[c]; i++) {
+            int sq = rsq[c][i];
+            int f = sq % 9;
+            int r = sq / 9;
+            int pt = pieces[sq] & PIECE_TYPE_MASK;
+            int is_drag = (pt == DRAGON);
+            if (pawn_file[c][f] == 0) {
+                if (pawn_file[opp][f] == 0) {
+                    r_mg += is_drag ? 24 : 32;
+                    r_eg += is_drag ? 18 : 22;
+                } else {
+                    r_mg += is_drag ? 12 : 16;
+                    r_eg += is_drag ? 8 : 10;
+                }
+            }
+            if (opp_kf >= 0) {
+                int df = abs(f - opp_kf);
+                if (df == 0) {
+                    r_mg += (pawn_file[c][f] == 0) ? 28 : 14;
+                    r_eg += (pawn_file[c][f] == 0) ? 32 : 16;
+                } else if (df == 1) {
+                    r_mg += (pawn_file[c][f] == 0) ? 14 : 7;
+                    r_eg += (pawn_file[c][f] == 0) ? 16 : 8;
+                }
+                int dr_k = abs(r - opp_kr);
+                if (dr_k == 0) {
+                    r_mg += is_drag ? 24 : 18;
+                    r_eg += is_drag ? 32 : 24;
+                } else if (dr_k == 1) {
+                    r_mg += is_drag ? 12 : 8;
+                    r_eg += is_drag ? 16 : 12;
+                }
+            }
+        }
+        if (c == BLACK) { mg += r_mg; eg += r_eg; }
+        else { mg -= r_mg; eg -= r_eg; }
+    }
+
+    /* King Zone Attack/Defense + Castle + Connectivity + Mating Net */
+    int k_danger[2] = {0, 0};
+    for (int c = 0; c < 2; c++) {
+        int opp = c ^ 1;
+        int ksq = b->king_sq[c];
+        if (ksq < 0) continue;
+
+        int kr = (c == BLACK) ? (ksq / 9) : (8 - ksq / 9);
+        int kf = (c == BLACK) ? (ksq % 9) : (8 - ksq % 9);
+
+        const StepList *ks = &KING_STEPS[c][ksq];
+        int kz_atk = atk_cnt[opp][ksq] * 2;
+        int kz_def = atk_cnt[c][ksq];
+        int kz_weak = 0;
+        int kz_over = 0;
+        int escapes = 0;
+        int gaps = 0;
+        int adj_def_mg = 0;
+
+        for (int i = 0; i < ks->count; i++) {
+            int z = ks->sq[i];
+            int a = atk_cnt[opp][z];
+            int d = atk_cnt[c][z];
+            kz_atk += a;
+            kz_def += d;
+            if (a > 0 && d <= 1) kz_weak++;
+            if (a >= 2 && a >= d) kz_over++;
+            int zp = pieces[z];
+            if (zp == EMPTY) {
+                gaps++;
+                if (a == 0) escapes++;
+            } else if ((zp >> 4) == c) {
+                int zpt = zp & PIECE_TYPE_MASK;
+                if (is_gold_like_pt(zpt)) adj_def_mg += 26;
+                else if (zpt == SILVER) adj_def_mg += 22;
+                else if (zpt == HORSE || zpt == DRAGON) adj_def_mg += 14;
+            } else if (a == 0) {
+                escapes++;
+            }
+        }
+
+        /* Gold/Silver connectivity around king */
+        int conn = 0;
+        for (int i = 0; i < def_cnt[c]; i++) {
+            int s1 = def_sq[c][i];
+            for (int j = i + 1; j < def_cnt[c]; j++) {
+                if (DIST_CHEBY[s1][def_sq[c][j]] == 1) conn++;
+            }
+        }
+        if (conn > 6) conn = 6;
+
+        /* Pawn shield in front of king */
+        int pshield = 0;
+        int dr = (c == BLACK) ? -1 : 1;
+        int r1 = ksq / 9 + dr;
+        int r2 = ksq / 9 + 2 * dr;
+        int krawf = ksq % 9;
+        for (int df = -1; df <= 1; df++) {
+            int nf = krawf + df;
+            if (nf < 0 || nf >= 9) continue;
+            if (r1 >= 0 && r1 < 9 && pieces[r1 * 9 + nf] == make_piece(c, PAWN)) pshield += 12;
+            else if (r2 >= 0 && r2 < 9 && kr >= 6 && pieces[r2 * 9 + nf] == make_piece(c, PAWN)) pshield += 7;
+        }
+
+        /* Explicit castle shape bonus */
+        int castle = eval_castle_shape(pieces, c, ksq);
+
+        /* Sitting-duck center king penalty (stronger when opponent has B/R in hand) */
+        int sit_pen = 0;
+        if (kf == 4 && kr >= 7) {
+            sit_pen = 24;
+            if (b->hands[opp][BISHOP] > 0) sit_pen += 22;
+            if (b->hands[opp][ROOK] > 0) sit_pen += 22;
+        } else if (b->hands[opp][BISHOP] > 0 || b->hands[opp][ROOK] > 0) {
+            /* Drop-in gaps near king when enemy holds major pieces in hand */
+            sit_pen += gaps * (b->hands[opp][ROOK] > 0 ? 5 : 4);
+        }
+
+        int def_mg = adj_def_mg + conn * 10 + pshield + castle - sit_pen;
+        int def_eg = adj_def_mg / 2 + conn * 4 + castle / 3;
+
+        int capped_def = (kz_def < 14) ? kz_def : 14;
+        int pressure = kz_atk * 14 + kz_weak * 24 + kz_over * 26 - capped_def * 7;
+        if (pressure < 0) pressure = 0;
+
+        /* Endgame mating net bonus when enemy king has few escapes under attack */
+        int mate_net = 0;
+        if (kz_atk >= 2 && escapes <= 2) {
+            mate_net = (3 - escapes) * (14 + kz_atk * 6);
+        }
+        k_danger[c] = kz_atk + kz_weak * 2 + (escapes <= 1 ? 3 : 0);
+
+        int net_mg = def_mg - pressure - mate_net / 2;
+        int net_eg = def_eg - pressure * 4 / 3 - mate_net;
+        if (c == BLACK) { mg += net_mg; eg += net_eg; }
+        else { mg -= net_mg; eg -= net_eg; }
+    }
+
+    /* Non-linear king attack bonus when multiple pieces swarm enemy king */
+    if (b_atk_cnt >= 2) b_atk_weight += b_atk_cnt * 20;
+    if (w_atk_cnt >= 2) w_atk_weight += w_atk_cnt * 20;
+    mg += (b_atk_weight - w_atk_weight);
+    eg += (b_atk_weight - w_atk_weight) * 3 / 2;
+
+    /* Hand material + fu-gire + diminishing excess pawns + mating-in-hand scaling */
+    for (int pt = PAWN; pt <= ROOK; pt++) {
+        int diff = b->hands[BLACK][pt] - b->hands[WHITE][pt];
+        if (diff) {
+            int hv = diff * HAND_VALUE[pt];
+            mg += hv;
+            eg += hv;
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        int opp_d = k_danger[c ^ 1];
+        if (opp_d > 10) opp_d = 10;
+        int h_mg = 0, h_eg = 0;
+
+        int np = b->hands[c][PAWN];
+        if (np > 0) {
+            h_mg += 24;
+            h_eg += 16;
+            if (np > 3) {
+                h_mg -= (np - 3) * 8;
+                h_eg -= (np - 3) * 6;
+            }
+        }
+        /* Mating material in hand scales with opponent king danger */
+        int ng = b->hands[c][GOLD];
+        int ns = b->hands[c][SILVER];
+        int nn = b->hands[c][KNIGHT];
+        int nb = b->hands[c][BISHOP];
+        int nr = b->hands[c][ROOK];
+        if (opp_d > 0) {
+            h_eg += ng * (6 + opp_d * 3) + ns * (4 + opp_d * 2) + nn * (3 + opp_d) + (nb + nr) * (4 + opp_d * 2);
+            h_mg += (ng * 2 + ns * 2 + nb * 3 + nr * 3) * opp_d / 2;
+        }
+        if (c == BLACK) { mg += h_mg; eg += h_eg; }
+        else { mg -= h_mg; eg -= h_eg; }
+    }
+
+    if (phase > 24) phase = 24;
+    int score = (mg * phase + eg * (24 - phase)) / 24;
+    if (b->turn == WHITE) score = -score;
+    return score + 14; /* Tempo bonus */
+}
+
+/* ============================================================
+ * Static Exchange Evaluation (Exact Shogi Material Swing)
+ * ============================================================ */
+static int find_lva(const int8_t *occ, int sq, int side, int *out_sq) {
+    int flag = (side == WHITE) ? WHITE_FLAG : 0;
+    int best_val = INF;
+    int best_sq = -1;
+    int best_pt = 0;
+
+    /* Pawn (cheapest) - immediate return */
+    int p_pawn = flag | PAWN;
+    const StepList *sl = &ATT_PAWN_FROM[side][sq];
+    for (int i = 0; i < sl->count; i++) {
+        int s = sl->sq[i];
+        if (occ[s] == p_pawn) {
+            *out_sq = s;
+            return PAWN;
+        }
+    }
+
+    /* Gold-like pieces (includes cheap PRO_PAWN) */
+    sl = &ATT_GOLD_FROM[side][sq];
+    for (int i = 0; i < sl->count; i++) {
+        int s = sl->sq[i];
+        int p = occ[s];
+        if (p && (p & WHITE_FLAG) == flag) {
+            int pt = p & PIECE_TYPE_MASK;
+            if (pt == PRO_PAWN || pt == PRO_LANCE || pt == PRO_KNIGHT || pt == PRO_SILVER || pt == GOLD) {
+                int v = CAPTURE_VALUE[pt];
+                if (v < best_val) { best_val = v; best_sq = s; best_pt = pt; }
+            }
+        }
+    }
+    if (best_pt == PRO_PAWN) {
+        *out_sq = best_sq;
+        return PRO_PAWN;
+    }
+
+    /* Lance */
+    int p_lance = flag | LANCE;
+    const Ray *lray = &LANCE_RAYS[side ^ 1][sq];
+    for (int i = 0; i < lray->count; i++) {
+        int s = lray->sq[i];
+        int p = occ[s];
+        if (p) {
+            if (p == p_lance && CAPTURE_VALUE[LANCE] < best_val) {
+                best_val = CAPTURE_VALUE[LANCE];
+                best_sq = s;
+                best_pt = LANCE;
+            }
+            break;
+        }
+    }
+
+    /* Knight */
+    int p_knight = flag | KNIGHT;
+    sl = &ATT_KNIGHT_FROM[side][sq];
+    for (int i = 0; i < sl->count; i++) {
+        int s = sl->sq[i];
+        if (occ[s] == p_knight && CAPTURE_VALUE[KNIGHT] < best_val) {
+            best_val = CAPTURE_VALUE[KNIGHT];
+            best_sq = s;
+            best_pt = KNIGHT;
+        }
+    }
+
+    /* Silver */
+    if (best_val > CAPTURE_VALUE[SILVER]) {
+        int p_silver = flag | SILVER;
+        sl = &ATT_SILVER_FROM[side][sq];
+        for (int i = 0; i < sl->count; i++) {
+            int s = sl->sq[i];
+            if (occ[s] == p_silver) {
+                best_val = CAPTURE_VALUE[SILVER];
+                best_sq = s;
+                best_pt = SILVER;
+                break;
+            }
+        }
+    }
+
+    /* Horse / Dragon / King step attackers */
+    if (best_val > CAPTURE_VALUE[HORSE]) {
+        int p_horse = flag | HORSE;
+        int p_dragon = flag | DRAGON;
+        int p_king = flag | KING;
+        sl = &KING_STEPS[side][sq];
+        for (int i = 0; i < sl->count; i++) {
+            int s = sl->sq[i];
+            int p = occ[s];
+            if (p == p_horse && CAPTURE_VALUE[HORSE] < best_val) {
+                best_val = CAPTURE_VALUE[HORSE]; best_sq = s; best_pt = HORSE;
+            } else if (p == p_dragon && CAPTURE_VALUE[DRAGON] < best_val) {
+                best_val = CAPTURE_VALUE[DRAGON]; best_sq = s; best_pt = DRAGON;
+            } else if (p == p_king && CAPTURE_VALUE[KING] < best_val) {
+                best_val = CAPTURE_VALUE[KING]; best_sq = s; best_pt = KING;
+            }
+        }
+    }
+
+    /* Bishop / Horse sliders */
+    if (best_val > CAPTURE_VALUE[BISHOP]) {
+        int p_bishop = flag | BISHOP;
+        int p_horse = flag | HORSE;
+        const RayList *rl = &BISHOP_RAYS[sq];
+        for (int r = 0; r < rl->count; r++) {
+            const Ray *ray = &rl->ray[r];
+            for (int i = 0; i < ray->count; i++) {
+                int s = ray->sq[i];
+                int p = occ[s];
+                if (p) {
+                    if (p == p_bishop && CAPTURE_VALUE[BISHOP] < best_val) {
+                        best_val = CAPTURE_VALUE[BISHOP]; best_sq = s; best_pt = BISHOP;
+                    } else if (p == p_horse && CAPTURE_VALUE[HORSE] < best_val) {
+                        best_val = CAPTURE_VALUE[HORSE]; best_sq = s; best_pt = HORSE;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Rook / Dragon sliders */
+    if (best_val > CAPTURE_VALUE[ROOK]) {
+        int p_rook = flag | ROOK;
+        int p_dragon = flag | DRAGON;
+        const RayList *rl = &ROOK_RAYS[sq];
+        for (int r = 0; r < rl->count; r++) {
+            const Ray *ray = &rl->ray[r];
+            for (int i = 0; i < ray->count; i++) {
+                int s = ray->sq[i];
+                int p = occ[s];
+                if (p) {
+                    if (p == p_rook && CAPTURE_VALUE[ROOK] < best_val) {
+                        best_val = CAPTURE_VALUE[ROOK]; best_sq = s; best_pt = ROOK;
+                    } else if (p == p_dragon && CAPTURE_VALUE[DRAGON] < best_val) {
+                        best_val = CAPTURE_VALUE[DRAGON]; best_sq = s; best_pt = DRAGON;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    *out_sq = best_sq;
+    return best_pt;
+}
+
+static int see_move(const Board *b, uint32_t m) {
+    int8_t occ[NUM_SQ];
+    memcpy(occ, b->pieces, NUM_SQ);
+
+    int to_sq = move_to_sq(m);
+    int from_sq = move_from_sq(m);
+    int p = move_piece(m);
+    int pt = p & PIECE_TYPE_MASK;
+    int color = p >> 4;
+    int cap = move_captured(m);
+    int promo = move_is_promote(m);
+
+    int gain[24];
+    int d = 0;
+
+    if (from_sq >= 81) {
+        gain[0] = 0;
+        occ[to_sq] = (int8_t)p;
+    } else {
+        gain[0] = cap ? CAPTURE_VALUE[cap & PIECE_TYPE_MASK] : 0;
+        if (promo) {
+            gain[0] += PROMO_GAIN[pt];
+            pt = PROMOTE_MAP[pt];
+        }
+        occ[from_sq] = EMPTY;
+        occ[to_sq] = (int8_t)make_piece(color, pt);
+    }
+
+    int cur_pt = pt;
+    int side = color ^ 1;
+    int to_r = to_sq / 9;
+
+    while (d < 23) {
+        int att_sq = -1;
+        int att_pt = find_lva(occ, to_sq, side, &att_sq);
+        if (att_pt == 0) break;
+
+        d++;
+        int next_pt = att_pt;
+        int pbonus = 0;
+        if (CAN_PROMOTE[att_pt] && (IN_PROMO_ZONE[side][to_r] || IN_PROMO_ZONE[side][att_sq / 9])) {
+            pbonus = PROMO_GAIN[att_pt];
+            next_pt = PROMOTE_MAP[att_pt];
+        }
+
+        gain[d] = CAPTURE_VALUE[cur_pt] + pbonus - gain[d - 1];
+        if (cur_pt == KING) {
+            /* Previous king capture was illegal; keep this branch favorable to prevent it */
+            gain[d] = CAPTURE_VALUE[KING];
+            break;
+        }
+        occ[att_sq] = EMPTY;
+        occ[to_sq] = (int8_t)make_piece(side, next_pt);
+        cur_pt = next_pt;
+        side ^= 1;
+    }
+
+    while (d > 0) {
+        if (-gain[d] < gain[d - 1]) gain[d - 1] = -gain[d];
+        d--;
+    }
+    return gain[0];
+}
+
+/* ============================================================
+ * Lockless Shared Transposition Table
+ * ============================================================ */
+typedef struct {
+    uint64_t key;
+    uint64_t data;
+} TTEntry;
+
+static TTEntry *g_tt = NULL;
+static size_t g_tt_mask = 0;
+static size_t g_tt_size = 0;
+
+static inline uint64_t pack_tt_data(int depth, int score, int flag, uint32_t move) {
+    uint64_t s = (uint64_t)((uint16_t)(int16_t)score);
+    uint64_t d = (uint64_t)(uint8_t)depth;
+    uint64_t f = (uint64_t)(uint8_t)flag;
+    uint64_t m = (uint64_t)move;
+    return (m << 32) | (s << 16) | (d << 8) | f;
+}
+
+static inline void unpack_tt_data(uint64_t data, int *depth, int *score, int *flag, uint32_t *move) {
+    *flag = (int)(data & 0xFFu);
+    *depth = (int)((data >> 8) & 0xFFu);
+    *score = (int)(int16_t)((data >> 16) & 0xFFFFu);
+    *move = (uint32_t)(data >> 32);
+}
+
+static inline int tt_probe(uint64_t h, int *depth, int *score, int *flag, uint32_t *move) {
+    TTEntry e = g_tt[h & g_tt_mask];
+    if ((e.key ^ e.data) == h) {
+        unpack_tt_data(e.data, depth, score, flag, move);
+        return 1;
+    }
+    return 0;
+}
+
+static inline void tt_store(uint64_t h, int depth, int score, int flag, uint32_t move) {
+    size_t idx = h & g_tt_mask;
+    TTEntry cur = g_tt[idx];
+    if ((cur.key ^ cur.data) == h) {
+        int cd, cs, cf;
+        uint32_t cm;
+        unpack_tt_data(cur.data, &cd, &cs, &cf, &cm);
+        if (depth < cd && flag != TT_EXACT) return;
+    }
+    uint64_t data = pack_tt_data(depth, score, flag, move);
+    g_tt[idx].key = h ^ data;
+    g_tt[idx].data = data;
+}
+
+static inline void tt_store_q(uint64_t h, int score, int flag, uint32_t move) {
+    size_t idx = h & g_tt_mask;
+    TTEntry cur = g_tt[idx];
+    if ((cur.key ^ cur.data) == h) {
+        int cd, cs, cf;
+        uint32_t cm;
+        unpack_tt_data(cur.data, &cd, &cs, &cf, &cm);
+        if (cd > 0) return;
+    }
+    uint64_t data = pack_tt_data(0, score, flag, move);
+    g_tt[idx].key = h ^ data;
+    g_tt[idx].data = data;
+}
+
+static inline int score_to_tt(int score, int ply) {
+    if (score >= MATE_THRESHOLD) return score + ply;
+    if (score <= -MATE_THRESHOLD) return score - ply;
+    return score;
+}
+static inline int score_from_tt(int score, int ply) {
+    if (score >= MATE_THRESHOLD) return score - ply;
+    if (score <= -MATE_THRESHOLD) return score + ply;
+    return score;
+}
+
+/* ============================================================
+ * Search Engine (PVS + Aspiration + NMP + RFP + LMR + Lazy SMP)
+ * ============================================================ */
+static atomic_int g_stop_flag;
+static int g_initialized = 0;
+
+static inline double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+#define EVAL_CACHE_SIZE 4096
+#define EVAL_CACHE_MASK (EVAL_CACHE_SIZE - 1)
+
+typedef struct {
+    int thread_id;
+    Board board;
+    int max_depth;
+    uint64_t nodes_limit;
+    double deadline_ms;
+    int has_deadline;
+
+    uint64_t nodes;
+    int aborted;
+    int iter_depth;
+
+    uint32_t killers[MAX_PLY][2];
+    uint32_t countermove[32][NUM_SQ];
+    int history[32][NUM_SQ];
+    int eval_stack[MAX_PLY];
+
+    uint64_t eval_key[EVAL_CACHE_SIZE];
+    int16_t eval_val[EVAL_CACHE_SIZE];
+
+    uint32_t best_move;
+    int best_score;
+    int completed_depth;
+    uint32_t pv[32];
+    int pv_len;
+} SearchWorker;
+
+static SearchWorker *g_workers = NULL;
+
+static inline int eval_cached(SearchWorker *w, const Board *b) {
+    uint64_t h = b->hash;
+    uint32_t idx = (uint32_t)(h & EVAL_CACHE_MASK);
+    if (w->eval_key[idx] == h && h != 0ULL) {
+        return (int)w->eval_val[idx];
+    }
+    int sc = evaluate(b);
+    w->eval_key[idx] = h;
+    w->eval_val[idx] = (int16_t)sc;
+    return sc;
+}
+
+#define HISTORY_MAX 32768
+
+static inline void update_history(int *slot, int bonus) {
+    int clamped = bonus;
+    if (clamped > 2400) clamped = 2400;
+    else if (clamped < -2400) clamped = -2400;
+    int cur = *slot;
+    int next = cur + clamped - (cur * abs(clamped)) / HISTORY_MAX;
+    if (next > HISTORY_MAX) next = HISTORY_MAX;
+    else if (next < -HISTORY_MAX) next = -HISTORY_MAX;
+    *slot = next;
+}
+
+static inline int mvv_lva(uint32_t m) {
+    int cap = move_captured(m);
+    int score = 0;
+    if (cap) {
+        score = CAPTURE_VALUE[cap & PIECE_TYPE_MASK] * 16 - CAPTURE_VALUE[move_piece(m) & PIECE_TYPE_MASK];
+    }
+    if (move_is_promote(m)) {
+        int pt = move_piece(m) & PIECE_TYPE_MASK;
+        score += PROMO_GAIN[pt] * 4;
+    }
+    return score;
+}
+
+static void score_moves(
+    const SearchWorker *w, const Board *b, const uint32_t *moves, int *scores, int *sees,
+    int n, uint32_t tt_move, int ply, uint32_t prev_move
+) {
+    uint32_t k0 = (ply < MAX_PLY) ? w->killers[ply][0] : MOVE_NONE;
+    uint32_t k1 = (ply < MAX_PLY) ? w->killers[ply][1] : MOVE_NONE;
+    uint32_t cm = (prev_move != MOVE_NONE) ? w->countermove[move_piece(prev_move)][move_to_sq(prev_move)] : MOVE_NONE;
+
+    for (int i = 0; i < n; i++) {
+        uint32_t m = moves[i];
+        sees[i] = 0;
+        if (m == tt_move) {
+            scores[i] = 10000000;
+        } else if (move_captured(m) || move_is_promote(m)) {
+            int cap = move_captured(m);
+            int att_pt = move_piece(m) & PIECE_TYPE_MASK;
+            int s;
+            if (cap && att_pt != KING && CAPTURE_VALUE[cap & PIECE_TYPE_MASK] >= CAPTURE_VALUE[att_pt]) {
+                s = CAPTURE_VALUE[cap & PIECE_TYPE_MASK] - CAPTURE_VALUE[att_pt];
+            } else {
+                s = see_move(b, m);
+            }
+            sees[i] = s;
+            if (s >= 0) {
+                scores[i] = 2000000 + mvv_lva(m);
+            } else {
+                scores[i] = -1000000 + s;
+            }
+        } else if (m == k0) {
+            scores[i] = 1500000;
+        } else if (m == k1) {
+            scores[i] = 1499000;
+        } else if (m == cm) {
+            scores[i] = 1490000;
+        } else {
+            scores[i] = w->history[move_piece(m)][move_to_sq(m)];
+        }
+    }
+}
+
+static inline uint32_t pick_best_move_ex(uint32_t *moves, int *scores, int *sees, int start, int n, int *out_see) {
+    int best_i = start;
+    int best_s = scores[start];
+    for (int i = start + 1; i < n; i++) {
+        if (scores[i] > best_s) {
+            best_s = scores[i];
+            best_i = i;
+        }
+    }
+    if (best_i != start) {
+        uint32_t tm = moves[start]; moves[start] = moves[best_i]; moves[best_i] = tm;
+        int ts = scores[start]; scores[start] = scores[best_i]; scores[best_i] = ts;
+        if (sees) {
+            int tv = sees[start]; sees[start] = sees[best_i]; sees[best_i] = tv;
+        }
+    }
+    if (out_see && sees) *out_see = sees[start];
+    return moves[start];
+}
+
+static inline uint32_t pick_best_move(uint32_t *moves, int *scores, int start, int n) {
+    return pick_best_move_ex(moves, scores, NULL, start, n, NULL);
+}
+
+static inline int check_stop(SearchWorker *w) {
+    if (atomic_load_explicit(&g_stop_flag, memory_order_relaxed)) {
+        w->aborted = 1;
+        return 1;
+    }
+    if (w->nodes_limit > 0 && w->nodes >= w->nodes_limit) {
+        w->aborted = 1;
+        return 1;
+    }
+    if (w->has_deadline && (w->nodes & 1023u) == 0u) {
+        if (now_ms() >= w->deadline_ms) {
+            atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);
+            w->aborted = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int quiescence(SearchWorker *w, int alpha, int beta, int ply, int qply) {
+    w->nodes++;
+    if (check_stop(w)) return 0;
+
+    Board *b = &w->board;
+    if (ply >= MAX_PLY - 2 || qply >= 10) {
+        return eval_cached(w, b);
+    }
+
+    int is_pv = (beta - alpha) > 1;
+    int orig_alpha = alpha;
+    uint64_t h = b->hash;
+    int tt_depth = 0, tt_score = 0, tt_flag = 0;
+    uint32_t tt_move = MOVE_NONE;
+    if (tt_probe(h, &tt_depth, &tt_score, &tt_flag, &tt_move)) {
+        if (!is_pv) {
+            int adj = score_from_tt(tt_score, ply);
+            if (tt_flag == TT_EXACT) return adj;
+            if (tt_flag == TT_LOWER && adj >= beta) return adj;
+            if (tt_flag == TT_UPPER && adj <= alpha) return adj;
+        }
+    }
+
+    int in_chk = b->check_hist[b->hist_len];
+    int stand_pat = -INF;
+    int best_score = -INF;
+    uint32_t best_move = MOVE_NONE;
+    uint32_t moves[MAX_MOVES];
+    int scores[MAX_MOVES];
+    int n;
+
+    if (!in_chk) {
+        stand_pat = eval_cached(w, b);
+        if (stand_pat >= beta) {
+            tt_store_q(h, score_to_tt(stand_pat, ply), TT_LOWER, MOVE_NONE);
+            return stand_pat;
+        }
+        best_score = stand_pat;
+        if (stand_pat > alpha) alpha = stand_pat;
+        /* Shogi max single capture + promo swing is ~2300+ (Dragon + promo) */
+        if (stand_pat + 2600 < alpha) return alpha;
+        n = gen_legal_moves(b, moves, 1);
+    } else {
+        n = gen_legal_moves(b, moves, 0);
+        if (n == 0) return -MATE_SCORE + ply;
+    }
+
+    for (int i = 0; i < n; i++) {
+        uint32_t m = moves[i];
+        scores[i] = (m == tt_move) ? 10000000 : mvv_lva(m);
+    }
+
+    for (int i = 0; i < n; i++) {
+        uint32_t m = pick_best_move(moves, scores, i, n);
+        if (!in_chk) {
+            int cap = move_captured(m);
+            int gain = cap ? CAPTURE_VALUE[cap & PIECE_TYPE_MASK] : 0;
+            if (move_is_promote(m)) {
+                gain += PROMO_GAIN[move_piece(m) & PIECE_TYPE_MASK];
+            }
+            /* Exact Shogi delta pruning */
+            if (stand_pat + gain + 260 < alpha) continue;
+            /* SEE pruning with exact fast-path: skip losing captures/promotions in quiescence */
+            int att_pt = move_piece(m) & PIECE_TYPE_MASK;
+            if (!(cap && att_pt != KING && CAPTURE_VALUE[cap & PIECE_TYPE_MASK] >= CAPTURE_VALUE[att_pt])) {
+                if (see_move(b, m) < 0) continue;
+            }
+        }
+        make_move(b, m);
+        int score = -quiescence(w, -beta, -alpha, ply + 1, qply + 1);
+        unmake_move(b);
+        if (w->aborted) return 0;
+        if (score > best_score) {
+            best_score = score;
+            best_move = m;
+        }
+        if (score >= beta) {
+            tt_store_q(h, score_to_tt(score, ply), TT_LOWER, m);
+            return score;
+        }
+        if (score > alpha) alpha = score;
+    }
+
+    int flag = (best_score <= orig_alpha) ? TT_UPPER : TT_EXACT;
+    tt_store_q(h, score_to_tt(best_score, ply), flag, best_move);
+    return best_score;
+}
+
+static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int allow_null, uint32_t prev_move) {
+    w->nodes++;
+    if (check_stop(w)) return 0;
+
+    Board *b = &w->board;
+    if (ply >= MAX_PLY - 2) return eval_cached(w, b);
+
+    if (ply > 0) {
+        int rep = is_sennichite(b);
+        if (rep == 1) return 0;
+        if (rep == 2) return -MATE_SCORE + ply;
+        if (rep == 3) return MATE_SCORE - ply;
+    }
+
+    int is_pv = (beta - alpha) > 1;
+    int in_chk = b->check_hist[b->hist_len];
+    if (in_chk && ply < w->iter_depth * 2 && ply < 40) depth++;
+
+    if (depth <= 0) {
+        return quiescence(w, alpha, beta, ply, 0);
+    }
+
+    uint64_t h = b->hash;
+    int tt_depth = 0, tt_score = 0, tt_flag = 0;
+    uint32_t tt_move = MOVE_NONE;
+    if (tt_probe(h, &tt_depth, &tt_score, &tt_flag, &tt_move)) {
+        if (!is_pv && tt_depth >= depth) {
+            int adj = score_from_tt(tt_score, ply);
+            if (tt_flag == TT_EXACT) return adj;
+            if (tt_flag == TT_LOWER && adj >= beta) return adj;
+            if (tt_flag == TT_UPPER && adj <= alpha) return adj;
+        }
+    }
+
+    /* Internal Iterative Reduction (IIR) */
+    if (depth >= 4 && tt_move == MOVE_NONE && !in_chk) {
+        depth--;
+    }
+
+    int static_eval = in_chk ? -INF : eval_cached(w, b);
+    if (ply < MAX_PLY) w->eval_stack[ply] = static_eval;
+    int improving = 0;
+    if (!in_chk && ply >= 2 && ply < MAX_PLY && w->eval_stack[ply - 2] > -INF + 100) {
+        improving = (static_eval > w->eval_stack[ply - 2]);
+    }
+
+    /* Reverse Futility Pruning (RFP) */
+    if (!is_pv && !in_chk && depth <= 4 && abs(beta) < MATE_THRESHOLD) {
+        int rfp_margin = 105 * depth - (improving ? 35 : 0);
+        if (static_eval - rfp_margin >= beta) return static_eval;
+    }
+
+    /* Razoring */
+    if (!is_pv && !in_chk && depth <= 2 && abs(alpha) < MATE_THRESHOLD) {
+        if (static_eval + 260 + 180 * (depth - 1) <= alpha) {
+            int q = quiescence(w, alpha, alpha + 1, ply, 0);
+            if (w->aborted) return 0;
+            if (q <= alpha) return q;
+        }
+    }
+
+    /* Null Move Pruning (NMP) */
+    if (allow_null && !is_pv && !in_chk && depth >= 3 && abs(beta) < MATE_THRESHOLD && static_eval >= beta) {
+        int r = 2 + depth / 5 + ((static_eval - beta > 250) ? 1 : 0);
+        make_null_move(b);
+        int score = -pvs(w, depth - 1 - r, -beta, -beta + 1, ply + 1, 0, MOVE_NONE);
+        unmake_null_move(b);
+        if (w->aborted) return 0;
+        if (score >= beta) return (score >= MATE_THRESHOLD) ? beta : score;
+    }
+
+    /* ProbCut */
+    if (!is_pv && !in_chk && depth >= 5 && abs(beta) < MATE_THRESHOLD) {
+        int pc_beta = beta + 220;
+        if (pc_beta < MATE_THRESHOLD && static_eval + 2600 >= pc_beta) {
+            int need = pc_beta - static_eval;
+            uint32_t pc_moves[MAX_MOVES];
+            int pc_scores[MAX_MOVES];
+            int pn = gen_legal_moves(b, pc_moves, 1);
+            for (int i = 0; i < pn; i++) pc_scores[i] = mvv_lva(pc_moves[i]);
+            int tried = 0;
+            for (int i = 0; i < pn && tried < 6; i++) {
+                uint32_t m = pick_best_move(pc_moves, pc_scores, i, pn);
+                int cap = move_captured(m);
+                int max_gain = cap ? CAPTURE_VALUE[cap & PIECE_TYPE_MASK] : 0;
+                if (move_is_promote(m)) max_gain += PROMO_GAIN[move_piece(m) & PIECE_TYPE_MASK];
+                if (max_gain < need) continue;
+                int s = see_move(b, m);
+                if (s < 0 || s < need) continue;
+                tried++;
+                make_move(b, m);
+                int q = -quiescence(w, -pc_beta, -pc_beta + 1, ply + 1, 0);
+                if (!w->aborted && q >= pc_beta) {
+                    int ps = -pvs(w, depth - 4, -pc_beta, -pc_beta + 1, ply + 1, 1, m);
+                    unmake_move(b);
+                    if (w->aborted) return 0;
+                    if (ps >= pc_beta) {
+                        tt_store(h, depth - 3, score_to_tt(ps, ply), TT_LOWER, m);
+                        return ps;
+                    }
+                } else {
+                    unmake_move(b);
+                    if (w->aborted) return 0;
+                }
+            }
+        }
+    }
+
+    uint32_t moves[MAX_MOVES];
+    int scores[MAX_MOVES];
+    int sees[MAX_MOVES];
+    int n = gen_legal_moves(b, moves, 0);
+    if (n == 0) return -MATE_SCORE + ply;
+
+    score_moves(w, b, moves, scores, sees, n, tt_move, ply, prev_move);
+
+    uint32_t k0 = (ply < MAX_PLY) ? w->killers[ply][0] : MOVE_NONE;
+    uint32_t k1 = (ply < MAX_PLY) ? w->killers[ply][1] : MOVE_NONE;
+    uint32_t cm = (prev_move != MOVE_NONE) ? w->countermove[move_piece(prev_move)][move_to_sq(prev_move)] : MOVE_NONE;
+
+    uint32_t quiet_tried[MAX_MOVES];
+    int quiet_cnt = 0;
+
+    int orig_alpha = alpha;
+    int best_score = -INF;
+    uint32_t best_move = moves[0];
+
+    for (int i = 0; i < n; i++) {
+        int move_see = 0;
+        uint32_t m = pick_best_move_ex(moves, scores, sees, i, n, &move_see);
+        int is_tactical = (move_captured(m) != 0) || move_is_promote(m);
+        int is_special_quiet = (m == k0 || m == k1 || m == cm);
+
+        /* Shallow futility pruning & zero-overhead LMP on late quiet moves/drops */
+        if (!is_pv && !in_chk && !is_tactical && !is_special_quiet && depth <= 3 &&
+            abs(alpha) < MATE_THRESHOLD) {
+            if (depth <= 2 && i >= (improving ? 5 : 3) &&
+                static_eval + 150 * depth + (improving ? 60 : 0) <= alpha) {
+                continue;
+            }
+            if (i >= ((improving ? 6 : 3) + depth * depth * 3)) {
+                continue;
+            }
+        }
+
+        /* Conservative SEE pruning on clearly losing captures at shallow depth */
+        if (!is_pv && !in_chk && is_tactical && depth <= 2 && i >= 1 &&
+            abs(alpha) < MATE_THRESHOLD && move_see < -120 * depth * depth) {
+            continue;
+        }
+
+        int drop_bad = 0;
+        if (!is_pv && depth >= 3 && i >= 3 && !in_chk && !is_tactical && move_is_drop(m)) {
+            int to_sq = move_to_sq(m);
+            if (is_square_attacked(b, to_sq, b->turn ^ 1)) {
+                drop_bad = (see_move(b, m) < 0);
+            }
+        }
+
+        make_move(b, m);
+        int gives_chk = b->check_hist[b->hist_len];
+        int score;
+        if (i == 0) {
+            score = -pvs(w, depth - 1, -beta, -alpha, ply + 1, 1, m);
+        } else {
+            int red = 0;
+            if (depth >= 3 && i >= 3 && !in_chk && !is_tactical && !gives_chk) {
+                int ld = (depth < 63) ? depth : 63;
+                int lm = (i < 63) ? i : 63;
+                red = LMR_TABLE[ld][lm];
+                if (is_pv) red--;
+                if (!improving) red++;
+                if (is_special_quiet) red--;
+                red -= w->history[move_piece(m)][move_to_sq(m)] / 8000;
+                if (drop_bad) red++;
+                if (red < 0) red = 0;
+                if (red >= depth) red = depth - 1;
+            }
+            score = -pvs(w, depth - 1 - red, -alpha - 1, -alpha, ply + 1, 1, m);
+            if (!w->aborted && score > alpha && red > 0) {
+                score = -pvs(w, depth - 1, -alpha - 1, -alpha, ply + 1, 1, m);
+            }
+            if (!w->aborted && score > alpha && score < beta) {
+                score = -pvs(w, depth - 1, -beta, -alpha, ply + 1, 1, m);
+            }
+        }
+        unmake_move(b);
+        if (w->aborted) return 0;
+
+        if (score > best_score) {
+            best_score = score;
+            best_move = m;
+        }
+        if (score > alpha) alpha = score;
+        if (alpha >= beta) {
+            if (!is_tactical) {
+                if (ply < MAX_PLY && w->killers[ply][0] != m) {
+                    w->killers[ply][1] = w->killers[ply][0];
+                    w->killers[ply][0] = m;
+                }
+                if (prev_move != MOVE_NONE) {
+                    w->countermove[move_piece(prev_move)][move_to_sq(prev_move)] = m;
+                }
+                int bonus = depth * depth * 32;
+                update_history(&w->history[move_piece(m)][move_to_sq(m)], bonus);
+                for (int q = 0; q < quiet_cnt; q++) {
+                    uint32_t qm = quiet_tried[q];
+                    update_history(&w->history[move_piece(qm)][move_to_sq(qm)], -bonus);
+                }
+            }
+            break;
+        }
+        if (!is_tactical && quiet_cnt < MAX_MOVES) {
+            quiet_tried[quiet_cnt++] = m;
+        }
+    }
+
+    int flag = (best_score <= orig_alpha) ? TT_UPPER : ((best_score >= beta) ? TT_LOWER : TT_EXACT);
+    tt_store(h, depth, score_to_tt(best_score, ply), flag, best_move);
+    return best_score;
+}
+
+static void extract_pv(const Board *root, uint32_t first_move, uint32_t *out_pv, int *out_len) {
+    Board tmp = *root;
+    int len = 0;
+    uint64_t seen[32];
+    if (first_move != MOVE_NONE) {
+        out_pv[len++] = first_move;
+        seen[0] = tmp.hash;
+        make_move(&tmp, first_move);
+    }
+    while (len < 24) {
+        int dup = 0;
+        for (int i = 0; i < len; i++) {
+            if (seen[i] == tmp.hash) { dup = 1; break; }
+        }
+        if (dup) break;
+        seen[len] = tmp.hash;
+
+        int td, ts, tf;
+        uint32_t tm = MOVE_NONE;
+        if (!tt_probe(tmp.hash, &td, &ts, &tf, &tm) || tm == MOVE_NONE) break;
+
+        uint32_t legal[MAX_MOVES];
+        int nl = gen_legal_moves(&tmp, legal, 0);
+        int ok = 0;
+        for (int i = 0; i < nl; i++) {
+            if (legal[i] == tm) { ok = 1; break; }
+        }
+        if (!ok) break;
+        out_pv[len++] = tm;
+        make_move(&tmp, tm);
+    }
+    *out_len = len;
+}
+
+static void *worker_entry(void *arg) {
+    SearchWorker *w = (SearchWorker *)arg;
+    Board *b = &w->board;
+
+    uint32_t legal[MAX_MOVES];
+    int n = gen_legal_moves(b, legal, 0);
+    if (n == 0) {
+        w->best_move = MOVE_NONE;
+        w->best_score = -MATE_SCORE;
+        w->completed_depth = 0;
+        w->pv_len = 0;
+        return NULL;
+    }
+
+    w->best_move = legal[0];
+    w->best_score = 0;
+    w->completed_depth = 0;
+    w->pv[0] = legal[0];
+    w->pv_len = 1;
+
+    if (n == 1) {
+        w->nodes = 1;
+        w->completed_depth = 1;
+        return NULL;
+    }
+
+    int start_depth = 1 + (w->thread_id & 1);
+    if (start_depth > w->max_depth) start_depth = 1;
+
+    for (int depth = start_depth; depth <= w->max_depth; depth++) {
+        w->iter_depth = depth;
+        int window = (depth >= 4 && abs(w->best_score) < MATE_THRESHOLD) ? 50 : INF;
+        int alpha = (window < INF) ? (w->best_score - window) : -INF;
+        int beta = (window < INF) ? (w->best_score + window) : INF;
+
+        uint32_t cur_best = w->best_move;
+        int cur_score = -INF;
+
+        for (;;) {
+            int td, ts, tf;
+            uint32_t tt_move = MOVE_NONE;
+            tt_probe(b->hash, &td, &ts, &tf, &tt_move);
+
+            int scores[MAX_MOVES];
+            int sees[MAX_MOVES];
+            score_moves(w, b, legal, scores, sees, n, (w->completed_depth > 0) ? w->best_move : tt_move, 0, MOVE_NONE);
+
+            int a = alpha;
+            cur_score = -INF;
+            cur_best = w->best_move;
+
+            for (int i = 0; i < n; i++) {
+                uint32_t m = pick_best_move_ex(legal, scores, sees, i, n, NULL);
+                int is_tactical = (move_captured(m) != 0) || move_is_promote(m);
+                int root_in_chk = b->check_hist[b->hist_len];
+                make_move(b, m);
+                int gives_chk = b->check_hist[b->hist_len];
+                int score;
+                if (i == 0) {
+                    score = -pvs(w, depth - 1, -beta, -a, 1, 1, m);
+                } else {
+                    int red = 0;
+                    if (depth >= 4 && i >= 6 && !root_in_chk && !is_tactical && !gives_chk) {
+                        red = (i >= 16 && depth >= 6) ? 2 : 1;
+                        if (red >= depth) red = depth - 1;
+                    }
+                    score = -pvs(w, depth - 1 - red, -a - 1, -a, 1, 1, m);
+                    if (!w->aborted && score > a && red > 0) {
+                        score = -pvs(w, depth - 1, -a - 1, -a, 1, 1, m);
+                    }
+                    if (!w->aborted && score > a && score < beta) {
+                        score = -pvs(w, depth - 1, -beta, -a, 1, 1, m);
+                    }
+                }
+                unmake_move(b);
+                if (w->aborted) break;
+
+                if (score > cur_score) {
+                    cur_score = score;
+                    cur_best = m;
+                }
+                if (score > a) a = score;
+                if (a >= beta) break;
+            }
+            if (w->aborted) break;
+
+            if (window < INF && (cur_score <= alpha || cur_score >= beta)) {
+                window *= 2;
+                if (window >= 600) {
+                    alpha = -INF; beta = INF; window = INF;
+                } else {
+                    alpha = w->best_score - window;
+                    beta = w->best_score + window;
+                    if (alpha < -INF) alpha = -INF;
+                    if (beta > INF) beta = INF;
+                }
+                continue;
+            }
+            break;
+        }
+
+        if (w->aborted) break;
+        w->best_move = cur_best;
+        w->best_score = cur_score;
+        w->completed_depth = depth;
+        tt_store(b->hash, depth, score_to_tt(cur_score, 0), TT_EXACT, cur_best);
+        extract_pv(b, cur_best, w->pv, &w->pv_len);
+
+        if (abs(cur_score) >= MATE_THRESHOLD) {
+            if (w->thread_id == 0) {
+                atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);
+            }
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* ============================================================
+ * Exported C API (for Python ctypes)
+ * ============================================================ */
+void core_init(int tt_mb) {
+    if (!g_initialized) {
+        init_tables();
+        g_initialized = 1;
+    }
+    if (tt_mb < 4) tt_mb = 4;
+    if (tt_mb > 512) tt_mb = 512;
+    size_t target_entries = ((size_t)tt_mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
+    size_t cap = 1024;
+    while (cap * 2 <= target_entries) cap *= 2;
+    if (g_tt == NULL || g_tt_size != cap) {
+        if (g_tt) free(g_tt);
+        g_tt = (TTEntry *)calloc(cap, sizeof(TTEntry));
+        g_tt_size = cap;
+        g_tt_mask = cap - 1;
+    }
+    if (g_workers == NULL) {
+        g_workers = (SearchWorker *)calloc(MAX_THREADS, sizeof(SearchWorker));
+    }
+}
+
+void core_clear_tt(void) {
+    if (g_tt && g_tt_size > 0) {
+        memset(g_tt, 0, g_tt_size * sizeof(TTEntry));
+    }
+    if (g_workers) {
+        for (int t = 0; t < MAX_THREADS; t++) {
+            memset(g_workers[t].eval_key, 0, sizeof(g_workers[t].eval_key));
+        }
+    }
+}
+
+void core_request_stop(void) {
+    atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);
+}
+
+static void load_board(Board *b, const int8_t *pieces, const int8_t *hands_flat, int turn, int ply) {
+    memset(b, 0, sizeof(Board));
+    b->king_sq[0] = -1;
+    b->king_sq[1] = -1;
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int p = pieces[sq];
+        b->pieces[sq] = (int8_t)p;
+        if ((p & PIECE_TYPE_MASK) == KING) {
+            b->king_sq[p >> 4] = sq;
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        for (int pt = 0; pt < 8; pt++) {
+            b->hands[c][pt] = hands_flat[c * 8 + pt];
+        }
+    }
+    b->turn = turn;
+    b->ply = ply;
+    b->hash = compute_full_hash(b);
+    b->hist_len = 0;
+    b->hash_hist[0] = b->hash;
+    b->check_hist[0] = (int8_t)is_in_check(b, turn);
+}
+
+int core_generate_legal_moves(const int8_t *pieces, const int8_t *hands_flat, int turn, uint32_t *out_moves) {
+    if (!g_initialized) core_init(32);
+    Board b;
+    load_board(&b, pieces, hands_flat, turn, 1);
+    return gen_legal_moves(&b, out_moves, 0);
+}
+
+int core_evaluate(const int8_t *pieces, const int8_t *hands_flat, int turn) {
+    if (!g_initialized) core_init(32);
+    Board b;
+    load_board(&b, pieces, hands_flat, turn, 1);
+    return evaluate(&b);
+}
+
+void core_search(
+    const int8_t *pieces,
+    const int8_t *hands_flat,
+    int turn,
+    int ply,
+    const uint64_t *hash_hist,
+    const int8_t *check_hist,
+    int hist_count,
+    int time_limit_ms,
+    int max_depth,
+    uint64_t nodes_limit,
+    int num_threads,
+    uint32_t *out_best_move,
+    int *out_score,
+    int *out_depth,
+    uint64_t *out_nodes,
+    uint32_t *out_pv,
+    int *out_pv_len
+) {
+    if (!g_initialized) core_init(64);
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > MAX_THREADS) num_threads = MAX_THREADS;
+    if (max_depth < 1) max_depth = 1;
+    if (max_depth > 60) max_depth = 60;
+
+    Board root;
+    load_board(&root, pieces, hands_flat, turn, ply);
+    if (hist_count > 0) {
+        int copy_n = (hist_count < MAX_HIST - 64) ? hist_count : (MAX_HIST - 64);
+        int start = hist_count - copy_n;
+        for (int i = 0; i < copy_n; i++) {
+            root.hash_hist[i] = hash_hist[start + i];
+            root.check_hist[i] = check_hist ? check_hist[start + i] : 0;
+        }
+        root.hist_len = copy_n - 1;
+        root.hash = root.hash_hist[root.hist_len];
+        root.check_hist[root.hist_len] = (int8_t)is_in_check(&root, root.turn);
+    }
+
+    atomic_store_explicit(&g_stop_flag, 0, memory_order_relaxed);
+    double deadline = (time_limit_ms > 0) ? (now_ms() + (double)time_limit_ms) : 0.0;
+    int has_deadline = (time_limit_ms > 0);
+
+    if (g_workers == NULL) {
+        g_workers = (SearchWorker *)calloc(MAX_THREADS, sizeof(SearchWorker));
+    }
+    SearchWorker *workers = g_workers;
+    pthread_t threads[MAX_THREADS];
+
+    for (int t = 0; t < num_threads; t++) {
+        SearchWorker *w = &workers[t];
+        w->thread_id = t;
+        w->board = root;
+        w->max_depth = max_depth;
+        w->nodes_limit = (t == 0) ? nodes_limit : 0;
+        w->deadline_ms = deadline;
+        w->has_deadline = has_deadline;
+        w->nodes = 0;
+        w->aborted = 0;
+        w->iter_depth = 0;
+        w->best_move = MOVE_NONE;
+        w->best_score = 0;
+        w->completed_depth = 0;
+        w->pv_len = 0;
+        memset(w->killers, 0, sizeof(w->killers));
+        memset(w->countermove, 0, sizeof(w->countermove));
+        memset(w->history, 0, sizeof(w->history));
+        memset(w->eval_stack, 0, sizeof(w->eval_stack));
+    }
+
+    for (int t = 1; t < num_threads; t++) {
+        pthread_create(&threads[t], NULL, worker_entry, &workers[t]);
+    }
+    worker_entry(&workers[0]);
+    atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);
+    for (int t = 1; t < num_threads; t++) {
+        pthread_join(threads[t], NULL);
+    }
+
+    uint64_t total_nodes = 0;
+    int best_w = 0;
+    for (int t = 0; t < num_threads; t++) {
+        total_nodes += workers[t].nodes;
+        if (workers[t].best_move != MOVE_NONE && workers[t].completed_depth > workers[best_w].completed_depth) {
+            best_w = t;
+        }
+    }
+
+    *out_best_move = workers[best_w].best_move;
+    *out_score = workers[best_w].best_score;
+    *out_depth = workers[best_w].completed_depth;
+    *out_nodes = total_nodes;
+    *out_pv_len = workers[best_w].pv_len;
+    for (int i = 0; i < workers[best_w].pv_len && i < 32; i++) {
+        out_pv[i] = workers[best_w].pv[i];
+    }
+}

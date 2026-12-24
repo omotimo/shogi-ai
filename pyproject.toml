@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shogi-ai"
+version = "0.1.0"
+description = "Scratch Python Shogi AI with USI, Floodgate CSA client, and incrementally-updated NNUE"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.21",
+]
+
+[tool.setuptools.packages.find]
+include = ["shogi_ai*"]
