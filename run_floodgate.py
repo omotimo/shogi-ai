@@ -47,12 +47,22 @@ def main() -> None:
     if args.eval == "fast":
         from shogi_ai.fast_engine import FastSearchEngine
 
+        nnue_file = args.nnue_path if (args.nnue_path and Path(args.nnue_path).is_file()) else ""
         engine = FastSearchEngine(
             num_threads=args.threads,
             tt_mb=args.tt_mb,
             use_book=not args.no_book,
+            nnue_path=nnue_file,
         )
-        logging.info("Using native C FastSearchEngine (threads=%d, tt=%dMB)", args.threads, args.tt_mb)
+        if nnue_file:
+            logging.info(
+                "Using native C FastSearchEngine + HalfKP NNUE (%s, threads=%d, tt=%dMB)",
+                nnue_file,
+                args.threads,
+                args.tt_mb,
+            )
+        else:
+            logging.info("Using native C FastSearchEngine (hand-crafted eval, threads=%d, tt=%dMB)", args.threads, args.tt_mb)
     else:
         if args.eval == "nnue":
             if args.nnue_path and Path(args.nnue_path).is_file():

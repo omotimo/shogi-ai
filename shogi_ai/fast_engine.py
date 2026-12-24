@@ -1,9 +1,9 @@
-"""Python ctypes wrapper for the native C Lazy-SMP Shogi engine."""
+"""Python ctypes wrapper for the native C Lazy-SMP Shogi engine (with HalfKP NNUE)."""
 
 from __future__ import annotations
 
 import ctypes
-import os
+import sys
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -13,21 +13,22 @@ from .book import OpeningBook
 from .constants import MOVE_NONE
 from .search import MATE_SCORE, MATE_THRESHOLD, SearchResult
 
-_DEFAULT_LIB_PATH = Path(
-    os.environ.get(
-        "SHOGI_CORE_LIB",
-        str(Path(__file__).resolve().parent / "native" / "libshogi_core.dylib"),
-    )
-)
+_NATIVE_DIR = Path(__file__).resolve().parent / "native"
+_DEFAULT_LIB_NAME = "libshogi_core.dylib" if sys.platform == "darwin" else "libshogi_core.so"
+_DEFAULT_LIB_PATH = _NATIVE_DIR / _DEFAULT_LIB_NAME
 
 
 class _NativeCore:
     def __init__(self, lib_path: Path = _DEFAULT_LIB_PATH, tt_mb: int = 64) -> None:
         if not lib_path.is_file():
-            raise FileNotFoundError(
-                f"Native library not found at {lib_path}. "
-                "Compile shogi_ai/native/shogi_core.c first."
-            )
+            # Fallback check for alternate extension
+            alt = _NATIVE_DIR / ("libshogi_core.so" if sys.platform == "darwin" else "libshogi_core.dylib")
+            if alt.is_file():
+                lib_path = alt
+            else:
+                raise FileNotFoundError(
+                    f"Native library not found at {lib_path}. Run `make build` first."
+                )
         lib = ctypes.CDLL(str(lib_path))
 
         lib.core_init.argtypes = [ctypes.c_int]
@@ -38,6 +39,24 @@ class _NativeCore:
 
         lib.core_request_stop.argtypes = []
         lib.core_request_stop.restype = None
+
+        lib.core_load_nnue.argtypes = [ctypes.c_char_p]
+        lib.core_load_nnue.restype = ctypes.c_int
+
+        lib.core_unload_nnue.argtypes = []
+        lib.core_unload_nnue.restype = None
+
+        lib.core_is_nnue_loaded.argtypes = []
+        lib.core_is_nnue_loaded.restype = ctypes.c_int
+
+        lib.core_verify_nnue_incremental.argtypes = [
+            ctypes.POINTER(ctypes.c_int8),
+            ctypes.POINTER(ctypes.c_int8),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+        ]
+        lib.core_verify_nnue_incremental.restype = ctypes.c_int
 
         lib.core_generate_legal_moves.argtypes = [
             ctypes.POINTER(ctypes.c_int8),
@@ -96,7 +115,6 @@ def _pack_board(board: Board):
 
 
 def generate_legal_moves_native(board: Board) -> list[int]:
-    """Generate legal moves via the C native core (used for parity verification)."""
     core = _get_core()
     pieces, hands_flat = _pack_board(board)
     out = (ctypes.c_uint32 * 600)()
@@ -105,14 +123,43 @@ def generate_legal_moves_native(board: Board) -> list[int]:
 
 
 def evaluate_native(board: Board) -> int:
-    """Evaluate position using the C native enhanced tapered evaluator."""
     core = _get_core()
     pieces, hands_flat = _pack_board(board)
     return int(core.lib.core_evaluate(pieces, hands_flat, board.turn))
 
 
+def load_nnue_native(path: str | Path) -> bool:
+    core = _get_core()
+    return bool(core.lib.core_load_nnue(str(path).encode("utf-8")))
+
+
+def unload_nnue_native() -> None:
+    core = _get_core()
+    core.lib.core_unload_nnue()
+
+
+def is_nnue_loaded_native() -> bool:
+    core = _get_core()
+    return bool(core.lib.core_is_nnue_loaded())
+
+
+def verify_nnue_incremental_native(board: Board, moves: list[int]) -> int:
+    core = _get_core()
+    pieces, hands_flat = _pack_board(board)
+    c_moves = (ctypes.c_uint32 * len(moves))(*moves) if moves else None
+    return int(
+        core.lib.core_verify_nnue_incremental(
+            pieces,
+            hands_flat,
+            board.turn,
+            c_moves if c_moves is not None else ctypes.POINTER(ctypes.c_uint32)(),
+            len(moves),
+        )
+    )
+
+
 class FastSearchEngine:
-    """High-speed Lazy-SMP Shogi engine backed by libshogi_core.dylib."""
+    """High-speed Lazy-SMP Shogi engine backed by native C core + optional HalfKP NNUE."""
 
     def __init__(
         self,
@@ -120,11 +167,27 @@ class FastSearchEngine:
         tt_mb: int = 64,
         book: Optional[OpeningBook] = None,
         use_book: bool = True,
+        nnue_path: str | Path = "",
     ) -> None:
         self.core = _get_core(tt_mb=tt_mb)
         self.num_threads = max(1, min(16, int(num_threads)))
         self.book = book if book is not None else OpeningBook()
         self.use_book = use_book
+        self.nnue_path = str(nnue_path) if nnue_path else ""
+
+        if self.nnue_path:
+            ok = self.load_nnue(self.nnue_path)
+            if not ok:
+                raise RuntimeError(f"Failed to load HalfKP NNUE weights from {self.nnue_path}")
+
+    def load_nnue(self, path: str | Path) -> bool:
+        return bool(self.core.lib.core_load_nnue(str(path).encode("utf-8")))
+
+    def unload_nnue(self) -> None:
+        self.core.lib.core_unload_nnue()
+
+    def is_nnue_loaded(self) -> bool:
+        return bool(self.core.lib.core_is_nnue_loaded())
 
     def new_game(self) -> None:
         self.core.lib.core_clear_tt()
@@ -144,7 +207,7 @@ class FastSearchEngine:
         start = time.monotonic()
 
         allow_book = self.use_book if use_book is None else use_book
-        if allow_book and self.book is not None and board.ply <= 36:
+        if allow_book and self.book is not None and board.ply <= 24:
             bm = self.book.probe(board)
             if bm is not None:
                 elapsed = int((time.monotonic() - start) * 1000)

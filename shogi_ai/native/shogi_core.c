@@ -7,6 +7,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "nnue_halfkp.h"
+
 /* ============================================================
  * Constants (identical encoding to shogi_ai/constants.py)
  * ============================================================ */
@@ -386,6 +388,7 @@ typedef struct {
     UndoEntry undo[MAX_HIST];
     uint64_t hash_hist[MAX_HIST];
     int8_t check_hist[MAX_HIST];
+    NNUEState *nnue;
 } Board;
 
 static uint64_t compute_full_hash(const Board *b) {
@@ -509,12 +512,15 @@ static void make_move(Board *b, uint32_t m) {
     u->old_cap_cnt = 0;
 
     uint64_t h = b->hash;
+    int is_drop = (from_sq >= 81);
+    int placed = p;
+    int old_drop_cnt = 0;
 
-    if (from_sq >= 81) {
+    if (is_drop) {
         int pt = from_sq - DROP_OFFSET;
-        int old_cnt = b->hands[color][pt];
-        b->hands[color][pt] = (int8_t)(old_cnt - 1);
-        h ^= ZOBRIST_HAND[color][pt][old_cnt] ^ ZOBRIST_HAND[color][pt][old_cnt - 1];
+        old_drop_cnt = b->hands[color][pt];
+        b->hands[color][pt] = (int8_t)(old_drop_cnt - 1);
+        h ^= ZOBRIST_HAND[color][pt][old_drop_cnt] ^ ZOBRIST_HAND[color][pt][old_drop_cnt - 1];
         b->pieces[to_sq] = (int8_t)p;
         h ^= ZOBRIST_BOARD[p][to_sq];
     } else {
@@ -529,7 +535,7 @@ static void make_move(Board *b, uint32_t m) {
             u->cap_hand_pt = (int8_t)cpt;
             u->old_cap_cnt = (int8_t)old_cnt;
         }
-        int placed = promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p;
+        placed = promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p;
         b->pieces[to_sq] = (int8_t)placed;
         h ^= ZOBRIST_BOARD[placed][to_sq];
         if ((p & PIECE_TYPE_MASK) == KING) {
@@ -544,9 +550,31 @@ static void make_move(Board *b, uint32_t m) {
     b->hist_len++;
     b->hash_hist[b->hist_len] = h;
     b->check_hist[b->hist_len] = (int8_t)is_in_check(b, opp);
+
+    if (b->nnue && g_nnue_loaded) {
+        nnue_push_move(
+            b->nnue,
+            b->pieces,
+            b->hands,
+            b->king_sq,
+            color,
+            is_drop,
+            from_sq,
+            to_sq,
+            p,
+            placed,
+            cap,
+            u->cap_hand_pt,
+            u->old_cap_cnt,
+            old_drop_cnt
+        );
+    }
 }
 
 static void unmake_move(Board *b) {
+    if (b->nnue && g_nnue_loaded) {
+        nnue_pop_move(b->nnue);
+    }
     b->hist_len--;
     const UndoEntry *u = &b->undo[b->hist_len];
     uint32_t m = u->move;
@@ -1085,6 +1113,16 @@ static inline void mark_atk(uint8_t *ac, uint8_t *am, int to_sq, uint8_t tier) {
 }
 
 static int evaluate(const Board *b) {
+    if (g_nnue_loaded) {
+        if (b->nnue) {
+            return nnue_evaluate_state(b->nnue, b->turn);
+        }
+        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
+        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+        nnue_refresh_perspective(acc_own, b->pieces, b->hands, b->king_sq, b->turn);
+        nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
+        return nnue_forward_acc(acc_own, acc_opp);
+    }
     int mg = 0, eg = 0;
     int phase = 0; /* max 24 */
     const int8_t *pieces = b->pieces;
@@ -1838,6 +1876,7 @@ typedef struct {
     int completed_depth;
     uint32_t pv[32];
     int pv_len;
+    NNUEState nnue_state;
 } SearchWorker;
 
 static SearchWorker *g_workers = NULL;
@@ -2495,6 +2534,67 @@ int core_generate_legal_moves(const int8_t *pieces, const int8_t *hands_flat, in
     return gen_legal_moves(&b, out_moves, 0);
 }
 
+int core_load_nnue(const char *path) {
+    if (!g_initialized) core_init(64);
+    int ok = nnue_load_file(path);
+    core_clear_tt();
+    return ok;
+}
+
+void core_unload_nnue(void) {
+    nnue_unload();
+    core_clear_tt();
+}
+
+int core_is_nnue_loaded(void) {
+    return g_nnue_loaded;
+}
+
+int core_verify_nnue_incremental(
+    const int8_t *pieces,
+    const int8_t *hands_flat,
+    int turn,
+    const uint32_t *moves,
+    int n_moves
+) {
+    if (!g_initialized) core_init(32);
+    if (!g_nnue_loaded) return 0;
+
+    Board b;
+    load_board(&b, pieces, hands_flat, turn, 1);
+    NNUEState *st = (NNUEState *)calloc(1, sizeof(NNUEState));
+    if (!st) return -9999;
+    b.nnue = st;
+    nnue_refresh_state(st, b.pieces, b.hands, b.king_sq);
+
+    int ok = 1;
+    for (int i = 0; i < n_moves; i++) {
+        int inc_val = nnue_evaluate_state(st, b.turn);
+        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
+        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+        nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
+        nnue_refresh_perspective(acc_opp, b.pieces, b.hands, b.king_sq, b.turn ^ 1);
+        int full_val = nnue_forward_acc(acc_own, acc_opp);
+        if (inc_val != full_val) {
+            ok = -(i + 1);
+            break;
+        }
+        make_move(&b, moves[i]);
+    }
+    if (ok == 1) {
+        int inc_val = nnue_evaluate_state(st, b.turn);
+        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
+        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+        nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
+        nnue_refresh_perspective(acc_opp, b.pieces, b.hands, b.king_sq, b.turn ^ 1);
+        int full_val = nnue_forward_acc(acc_own, acc_opp);
+        if (inc_val != full_val) ok = -(n_moves + 1);
+    }
+
+    free(st);
+    return ok;
+}
+
 int core_evaluate(const int8_t *pieces, const int8_t *hands_flat, int turn) {
     if (!g_initialized) core_init(32);
     Board b;
@@ -2555,6 +2655,12 @@ void core_search(
         SearchWorker *w = &workers[t];
         w->thread_id = t;
         w->board = root;
+        if (g_nnue_loaded) {
+            w->board.nnue = &w->nnue_state;
+            nnue_refresh_state(&w->nnue_state, w->board.pieces, w->board.hands, w->board.king_sq);
+        } else {
+            w->board.nnue = NULL;
+        }
         w->max_depth = max_depth;
         w->nodes_limit = (t == 0) ? nodes_limit : 0;
         w->deadline_ms = deadline;

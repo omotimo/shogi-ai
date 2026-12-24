@@ -64,7 +64,8 @@ class USIProtocol:
         if eval_type == "fast":
             from .fast_engine import FastSearchEngine
 
-            self.engine = FastSearchEngine(num_threads=threads, use_book=use_book)
+            nnue_path = nnue_file if (nnue_file and Path(nnue_file).is_file()) else ""
+            self.engine = FastSearchEngine(num_threads=threads, use_book=use_book, nnue_path=nnue_path)
             return
         if eval_type == "nnue" and nnue_file and Path(nnue_file).is_file():
             evaluator = NNUEEvaluator.from_file(nnue_file)
