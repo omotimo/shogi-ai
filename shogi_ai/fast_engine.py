@@ -57,6 +57,12 @@ class _NativeCore:
         lib.core_get_nnue_clamp.argtypes = []
         lib.core_get_nnue_clamp.restype = ctypes.c_int
 
+        lib.core_set_nnue_mat_pct.argtypes = [ctypes.c_int]
+        lib.core_set_nnue_mat_pct.restype = None
+
+        lib.core_get_nnue_mat_pct.argtypes = []
+        lib.core_get_nnue_mat_pct.restype = ctypes.c_int
+
         lib.core_verify_nnue_incremental.argtypes = [
             ctypes.POINTER(ctypes.c_int8),
             ctypes.POINTER(ctypes.c_int8),
@@ -161,6 +167,16 @@ def set_nnue_clamp_native(clamp: int) -> None:
 def get_nnue_clamp_native() -> int:
     core = _get_core()
     return int(core.lib.core_get_nnue_clamp())
+
+
+def set_nnue_mat_pct_native(pct: int) -> None:
+    core = _get_core()
+    core.lib.core_set_nnue_mat_pct(int(pct))
+
+
+def get_nnue_mat_pct_native() -> int:
+    core = _get_core()
+    return int(core.lib.core_get_nnue_mat_pct())
 
 
 def verify_nnue_incremental_native(board: Board, moves: list[int]) -> int:

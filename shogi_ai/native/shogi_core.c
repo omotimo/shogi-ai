@@ -1137,6 +1137,7 @@ static inline int evaluate_material_only(const Board *b) {
 }
 
 static int g_nnue_residual_clamp = 500;
+static int g_nnue_mat_pct_override = -1; /* -1 = auto (100 for v1, 0 for v2); >=0 = explicit percent */
 
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
@@ -1150,19 +1151,19 @@ static int evaluate(const Board *b) {
             nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
             res = nnue_forward_acc(acc_own, acc_opp);
         }
-        if (g_nnue.version >= 2) {
-            /* SHOGIAI_HALFKP2 is pure end-to-end NNUE (no material base, no residual clamp) */
-            if (res > MATE_THRESHOLD - 100) res = MATE_THRESHOLD - 100;
-            else if (res < -(MATE_THRESHOLD - 100)) res = -(MATE_THRESHOLD - 100);
-            return res;
+        int mat_pct = (g_nnue_mat_pct_override >= 0) ? g_nnue_mat_pct_override : ((g_nnue.version >= 2) ? 50 : 100);
+        int mat = (mat_pct > 0) ? (int)(((int64_t)evaluate_material_only(b) * mat_pct) / 100) : 0;
+        if (g_nnue.version < 2) {
+            int clamp = g_nnue_residual_clamp;
+            if (clamp > 0) {
+                if (res > clamp) res = clamp;
+                else if (res < -clamp) res = -clamp;
+            }
         }
-        int mat = evaluate_material_only(b);
-        int clamp = g_nnue_residual_clamp;
-        if (clamp > 0) {
-            if (res > clamp) res = clamp;
-            else if (res < -clamp) res = -clamp;
-        }
-        return mat + res;
+        int total = mat + res;
+        if (total > MATE_THRESHOLD - 100) total = MATE_THRESHOLD - 100;
+        else if (total < -(MATE_THRESHOLD - 100)) total = -(MATE_THRESHOLD - 100);
+        return total;
     }
     int mg = 0, eg = 0;
     int phase = 0; /* max 24 */
@@ -2831,6 +2832,11 @@ void core_init(int tt_mb) {
             int v = atoi(env_clamp);
             g_nnue_residual_clamp = (v > 0) ? v : 0;
         }
+        const char *env_mat = getenv("SHOGIAI_NNUE_MAT_PCT");
+        if (env_mat && env_mat[0] != '\0') {
+            int v = atoi(env_mat);
+            g_nnue_mat_pct_override = (v >= 0) ? v : -1;
+        }
         g_initialized = 1;
     }
     if (tt_mb < 4) tt_mb = 4;
@@ -2933,6 +2939,15 @@ void core_set_nnue_clamp(int clamp) {
 
 int core_get_nnue_clamp(void) {
     return g_nnue_residual_clamp;
+}
+
+void core_set_nnue_mat_pct(int pct) {
+    g_nnue_mat_pct_override = (pct >= 0) ? pct : -1;
+    core_clear_tt();
+}
+
+int core_get_nnue_mat_pct(void) {
+    return (g_nnue_mat_pct_override >= 0) ? g_nnue_mat_pct_override : ((g_nnue.version >= 2) ? 50 : 100);
 }
 
 int core_verify_nnue_incremental(
