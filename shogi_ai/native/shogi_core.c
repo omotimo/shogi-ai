@@ -1180,7 +1180,8 @@ static inline int evaluate_material_only(const Board *b) {
 }
 
 static int g_nnue_residual_clamp = 500;
-static int g_nnue_mat_pct_override = -1; /* -1 = auto (100 for v1, 0 for v2); >=0 = explicit percent */
+static int g_nnue_mat_pct_override = -1; /* -1 = auto (100 for v1, 50 for v2); >=0 = explicit percent */
+static int g_nnue_scale_pct = 100;       /* final eval multiplier percent (e.g. 100, 150, 200) */
 
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
@@ -1204,6 +1205,9 @@ static int evaluate(const Board *b) {
             }
         }
         int total = mat + res;
+        if (g_nnue_scale_pct != 100) {
+            total = (int)(((int64_t)total * g_nnue_scale_pct) / 100);
+        }
         if (total > MATE_THRESHOLD - 100) total = MATE_THRESHOLD - 100;
         else if (total < -(MATE_THRESHOLD - 100)) total = -(MATE_THRESHOLD - 100);
         return total;
@@ -2880,6 +2884,11 @@ void core_init(int tt_mb) {
             int v = atoi(env_mat);
             g_nnue_mat_pct_override = (v >= 0) ? v : -1;
         }
+        const char *env_scale = getenv("SHOGIAI_NNUE_SCALE_PCT");
+        if (env_scale && env_scale[0] != '\0') {
+            int v = atoi(env_scale);
+            g_nnue_scale_pct = (v > 0) ? v : 100;
+        }
         g_initialized = 1;
     }
     if (tt_mb < 4) tt_mb = 4;
@@ -2992,6 +3001,15 @@ void core_set_nnue_mat_pct(int pct) {
 
 int core_get_nnue_mat_pct(void) {
     return (g_nnue_mat_pct_override >= 0) ? g_nnue_mat_pct_override : ((g_nnue.version >= 2) ? 50 : 100);
+}
+
+void core_set_nnue_scale_pct(int pct) {
+    g_nnue_scale_pct = (pct > 0) ? pct : 100;
+    core_clear_tt();
+}
+
+int core_get_nnue_scale_pct(void) {
+    return g_nnue_scale_pct;
 }
 
 int core_verify_nnue_incremental(
