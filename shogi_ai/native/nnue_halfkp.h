@@ -65,7 +65,23 @@ typedef struct {
 } HalfKPWeights;
 
 typedef struct {
+    int8_t mover_color;
+    int8_t is_drop;
+    int8_t from_sq;
+    int8_t to_sq;
+    int8_t moved_piece;
+    int8_t placed_piece;
+    int8_t captured_piece;
+    int8_t cap_hand_pt;
+    int8_t old_cap_cnt;
+    int8_t old_drop_cnt;
+    int8_t king_sq_after[2];
+} NNUEDirty;
+
+typedef struct {
     int16_t acc[HALFKP_MAX_STACK][2][HALFKP_L1] __attribute__((aligned(16)));
+    NNUEDirty dirty[HALFKP_MAX_STACK];
+    uint8_t computed[HALFKP_MAX_STACK][2];
     int ply;
 } NNUEState;
 
@@ -149,6 +165,70 @@ static inline void ft_sub_feature(int16_t *dst, int feat_idx) {
 #endif
 }
 
+static inline void ft_copy_sub_add(
+    int16_t *dst,
+    const int16_t *src,
+    int sub_idx,
+    int add_idx
+) {
+    if (sub_idx < 0 || add_idx < 0) {
+        memcpy(dst, src, HALFKP_L1 * sizeof(int16_t));
+        if (sub_idx >= 0) ft_sub_feature(dst, sub_idx);
+        if (add_idx >= 0) ft_add_feature(dst, add_idx);
+        return;
+    }
+    const int16_t *ws = &g_nnue.ft_weight[(size_t)sub_idx * HALFKP_L1];
+    const int16_t *wa = &g_nnue.ft_weight[(size_t)add_idx * HALFKP_L1];
+#ifdef __ARM_NEON
+    for (int i = 0; i < HALFKP_L1; i += 8) {
+        int16x8_t v = vld1q_s16(&src[i]);
+        v = vsubq_s16(v, vld1q_s16(&ws[i]));
+        v = vaddq_s16(v, vld1q_s16(&wa[i]));
+        vst1q_s16(&dst[i], v);
+    }
+#else
+    for (int i = 0; i < HALFKP_L1; i++) {
+        dst[i] = (int16_t)(src[i] - ws[i] + wa[i]);
+    }
+#endif
+}
+
+static inline void ft_copy_sub2_add2(
+    int16_t *dst,
+    const int16_t *src,
+    int s1,
+    int a1,
+    int s2,
+    int a2
+) {
+    if (s1 < 0 || a1 < 0 || s2 < 0 || a2 < 0) {
+        memcpy(dst, src, HALFKP_L1 * sizeof(int16_t));
+        if (s1 >= 0) ft_sub_feature(dst, s1);
+        if (a1 >= 0) ft_add_feature(dst, a1);
+        if (s2 >= 0) ft_sub_feature(dst, s2);
+        if (a2 >= 0) ft_add_feature(dst, a2);
+        return;
+    }
+    const int16_t *ws1 = &g_nnue.ft_weight[(size_t)s1 * HALFKP_L1];
+    const int16_t *wa1 = &g_nnue.ft_weight[(size_t)a1 * HALFKP_L1];
+    const int16_t *ws2 = &g_nnue.ft_weight[(size_t)s2 * HALFKP_L1];
+    const int16_t *wa2 = &g_nnue.ft_weight[(size_t)a2 * HALFKP_L1];
+#ifdef __ARM_NEON
+    for (int i = 0; i < HALFKP_L1; i += 8) {
+        int16x8_t v = vld1q_s16(&src[i]);
+        v = vsubq_s16(v, vld1q_s16(&ws1[i]));
+        v = vaddq_s16(v, vld1q_s16(&wa1[i]));
+        v = vsubq_s16(v, vld1q_s16(&ws2[i]));
+        v = vaddq_s16(v, vld1q_s16(&wa2[i]));
+        vst1q_s16(&dst[i], v);
+    }
+#else
+    for (int i = 0; i < HALFKP_L1; i++) {
+        dst[i] = (int16_t)(src[i] - ws1[i] + wa1[i] - ws2[i] + wa2[i]);
+    }
+#endif
+}
+
 static void nnue_refresh_perspective(
     int16_t *dst,
     const int8_t *pieces,
@@ -187,12 +267,12 @@ static void nnue_refresh_state(
     st->ply = 0;
     nnue_refresh_perspective(st->acc[0][0], pieces, hands, king_sq, 0);
     nnue_refresh_perspective(st->acc[0][1], pieces, hands, king_sq, 1);
+    st->computed[0][0] = 1;
+    st->computed[0][1] = 1;
 }
 
-static void nnue_push_move(
+static inline void nnue_push_move(
     NNUEState *st,
-    const int8_t *pieces_after,
-    const int8_t hands_after[2][8],
     const int king_sq_after[2],
     int mover_color,
     int is_drop,
@@ -205,45 +285,101 @@ static void nnue_push_move(
     int old_cap_cnt,
     int old_drop_cnt
 ) {
-    int prev_ply = st->ply;
-    int cur_ply = prev_ply + 1;
-    if (cur_ply >= HALFKP_MAX_STACK) {
-        st->ply = cur_ply;
-        return;
-    }
+    int cur_ply = st->ply + 1;
     st->ply = cur_ply;
+    if (cur_ply >= HALFKP_MAX_STACK) return;
 
-    int moved_is_king = (!is_drop) && ((moved_piece & 15) == 8);
-
-    for (int persp = 0; persp < 2; persp++) {
-        int16_t *dst = st->acc[cur_ply][persp];
-        if (moved_is_king && persp == mover_color) {
-            nnue_refresh_perspective(dst, pieces_after, hands_after, king_sq_after, persp);
-            continue;
-        }
-        memcpy(dst, st->acc[prev_ply][persp], HALFKP_L1 * sizeof(int16_t));
-        int ksq = king_sq_after[persp];
-        if (ksq < 0) continue;
-
-        if (is_drop) {
-            int drop_pt = from_sq - 80;
-            ft_sub_feature(dst, halfkp_hand_index(persp, ksq, mover_color, drop_pt, old_drop_cnt));
-            ft_add_feature(dst, halfkp_board_index(persp, ksq, placed_piece, to_sq));
-        } else {
-            if (!moved_is_king) {
-                ft_sub_feature(dst, halfkp_board_index(persp, ksq, moved_piece, from_sq));
-                ft_add_feature(dst, halfkp_board_index(persp, ksq, placed_piece, to_sq));
-            }
-            if (captured_piece) {
-                ft_sub_feature(dst, halfkp_board_index(persp, ksq, captured_piece, to_sq));
-                ft_add_feature(dst, halfkp_hand_index(persp, ksq, mover_color, cap_hand_pt, old_cap_cnt + 1));
-            }
-        }
-    }
+    NNUEDirty *d = &st->dirty[cur_ply];
+    d->mover_color = (int8_t)mover_color;
+    d->is_drop = (int8_t)is_drop;
+    d->from_sq = (int8_t)from_sq;
+    d->to_sq = (int8_t)to_sq;
+    d->moved_piece = (int8_t)moved_piece;
+    d->placed_piece = (int8_t)placed_piece;
+    d->captured_piece = (int8_t)captured_piece;
+    d->cap_hand_pt = (int8_t)cap_hand_pt;
+    d->old_cap_cnt = (int8_t)old_cap_cnt;
+    d->old_drop_cnt = (int8_t)old_drop_cnt;
+    d->king_sq_after[0] = (int8_t)king_sq_after[0];
+    d->king_sq_after[1] = (int8_t)king_sq_after[1];
+    st->computed[cur_ply][0] = 0;
+    st->computed[cur_ply][1] = 0;
 }
 
 static inline void nnue_pop_move(NNUEState *st) {
     if (st->ply > 0) st->ply--;
+}
+
+static void nnue_ensure_computed(
+    NNUEState *st,
+    const int8_t *pieces,
+    const int8_t hands[2][8],
+    const int king_sq[2],
+    int persp
+) {
+    int cur = st->ply;
+    if (cur >= HALFKP_MAX_STACK) {
+        nnue_refresh_perspective(st->acc[HALFKP_MAX_STACK - 1][persp], pieces, hands, king_sq, persp);
+        return;
+    }
+    if (st->computed[cur][persp]) return;
+
+    int p = cur;
+    int need_refresh = 0;
+    while (p > 0 && !st->computed[p][persp]) {
+        const NNUEDirty *d = &st->dirty[p];
+        int moved_is_king = (!d->is_drop) && ((d->moved_piece & 15) == 8);
+        if (moved_is_king && d->mover_color == persp) {
+            need_refresh = 1;
+            break;
+        }
+        if (cur - p >= 4) {
+            need_refresh = 1;
+            break;
+        }
+        p--;
+    }
+
+    if (need_refresh || !st->computed[p][persp]) {
+        nnue_refresh_perspective(st->acc[cur][persp], pieces, hands, king_sq, persp);
+        st->computed[cur][persp] = 1;
+        return;
+    }
+
+    for (int k = p + 1; k <= cur; k++) {
+        const NNUEDirty *d = &st->dirty[k];
+        int16_t *dst = st->acc[k][persp];
+        const int16_t *src = st->acc[k - 1][persp];
+        int ksq = d->king_sq_after[persp];
+        if (ksq < 0) {
+            memcpy(dst, src, HALFKP_L1 * sizeof(int16_t));
+        } else if (d->is_drop) {
+            int drop_pt = d->from_sq - 80;
+            int s1 = halfkp_hand_index(persp, ksq, d->mover_color, drop_pt, d->old_drop_cnt);
+            int a1 = halfkp_board_index(persp, ksq, d->placed_piece, d->to_sq);
+            ft_copy_sub_add(dst, src, s1, a1);
+        } else {
+            int moved_is_king = ((d->moved_piece & 15) == 8);
+            if (!moved_is_king && d->captured_piece) {
+                int s1 = halfkp_board_index(persp, ksq, d->moved_piece, d->from_sq);
+                int a1 = halfkp_board_index(persp, ksq, d->placed_piece, d->to_sq);
+                int s2 = halfkp_board_index(persp, ksq, d->captured_piece, d->to_sq);
+                int a2 = halfkp_hand_index(persp, ksq, d->mover_color, d->cap_hand_pt, d->old_cap_cnt + 1);
+                ft_copy_sub2_add2(dst, src, s1, a1, s2, a2);
+            } else if (!moved_is_king) {
+                int s1 = halfkp_board_index(persp, ksq, d->moved_piece, d->from_sq);
+                int a1 = halfkp_board_index(persp, ksq, d->placed_piece, d->to_sq);
+                ft_copy_sub_add(dst, src, s1, a1);
+            } else if (d->captured_piece) {
+                int s1 = halfkp_board_index(persp, ksq, d->captured_piece, d->to_sq);
+                int a1 = halfkp_hand_index(persp, ksq, d->mover_color, d->cap_hand_pt, d->old_cap_cnt + 1);
+                ft_copy_sub_add(dst, src, s1, a1);
+            } else {
+                memcpy(dst, src, HALFKP_L1 * sizeof(int16_t));
+            }
+        }
+        st->computed[k][persp] = 1;
+    }
 }
 
 static inline int16_t nnue_clamp_i16(int v, int lo, int hi) {
@@ -252,24 +388,42 @@ static inline int16_t nnue_clamp_i16(int v, int lo, int hi) {
 
 static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     uint8_t x1[HALFKP_L1 * 2] __attribute__((aligned(16)));
+#ifdef __ARM_NEON
+    const int16x8_t vzero = vdupq_n_s16(0);
+    const int16x8_t vqa = vdupq_n_s16(HALFKP_QA);
+    for (int i = 0; i < HALFKP_L1; i += 8) {
+        int16x8_t a = vminq_s16(vmaxq_s16(vld1q_s16(&acc_own[i]), vzero), vqa);
+        int16x8_t b = vminq_s16(vmaxq_s16(vld1q_s16(&acc_opp[i]), vzero), vqa);
+        vst1_u8(&x1[i], vqmovun_s16(a));
+        vst1_u8(&x1[HALFKP_L1 + i], vqmovun_s16(b));
+    }
+#else
     for (int i = 0; i < HALFKP_L1; i++) {
         x1[i] = (uint8_t)nnue_clamp_i16(acc_own[i], 0, HALFKP_QA);
         x1[HALFKP_L1 + i] = (uint8_t)nnue_clamp_i16(acc_opp[i], 0, HALFKP_QA);
     }
+#endif
 
     uint8_t x2[HALFKP_L2] __attribute__((aligned(16)));
     for (int o = 0; o < HALFKP_L2; o++) {
         int32_t sum = g_nnue.l1_bias[o];
         const int8_t *w = &g_nnue.l1_weight[o * (HALFKP_L1 * 2)];
 #ifdef __ARM_NEON
-        int32x4_t vacc = vdupq_n_s32(0);
-        for (int i = 0; i < HALFKP_L1 * 2; i += 8) {
-            int16x8_t vx = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(&x1[i])));
-            int16x8_t vw = vmovl_s8(vld1_s8(&w[i]));
-            vacc = vmlal_s16(vacc, vget_low_s16(vx), vget_low_s16(vw));
-            vacc = vmlal_s16(vacc, vget_high_s16(vx), vget_high_s16(vw));
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < HALFKP_L1 * 2; i += 16) {
+            uint8x16_t ux = vld1q_u8(&x1[i]);
+            int8x16_t sw = vld1q_s8(&w[i]);
+            int16x8_t xl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ux)));
+            int16x8_t xh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ux)));
+            int16x8_t wl = vmovl_s8(vget_low_s8(sw));
+            int16x8_t wh = vmovl_s8(vget_high_s8(sw));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xl), vget_low_s16(wl));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xl), vget_high_s16(wl));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xh), vget_low_s16(wh));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xh), vget_high_s16(wh));
         }
-        sum += vaddvq_s32(vacc);
+        sum += vaddvq_s32(vaddq_s32(vacc0, vacc1));
 #else
         for (int i = 0; i < HALFKP_L1 * 2; i++) {
             sum += (int32_t)x1[i] * (int32_t)w[i];
@@ -283,21 +437,67 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     for (int o = 0; o < HALFKP_L3; o++) {
         int32_t sum = g_nnue.l2_bias[o];
         const int8_t *w = &g_nnue.l2_weight[o * HALFKP_L2];
+#ifdef __ARM_NEON
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < HALFKP_L2; i += 16) {
+            uint8x16_t ux = vld1q_u8(&x2[i]);
+            int8x16_t sw = vld1q_s8(&w[i]);
+            int16x8_t xl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ux)));
+            int16x8_t xh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ux)));
+            int16x8_t wl = vmovl_s8(vget_low_s8(sw));
+            int16x8_t wh = vmovl_s8(vget_high_s8(sw));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xl), vget_low_s16(wl));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xl), vget_high_s16(wl));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xh), vget_low_s16(wh));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xh), vget_high_s16(wh));
+        }
+        sum += vaddvq_s32(vaddq_s32(vacc0, vacc1));
+#else
         for (int i = 0; i < HALFKP_L2; i++) {
             sum += (int32_t)x2[i] * (int32_t)w[i];
         }
+#endif
         int32_t act = sum / HALFKP_QB;
         x3[o] = (uint8_t)((act < 0) ? 0 : ((act > 127) ? 127 : act));
     }
 
     int32_t out = g_nnue.out_bias;
+#ifdef __ARM_NEON
+    {
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < HALFKP_L3; i += 16) {
+            uint8x16_t ux = vld1q_u8(&x3[i]);
+            int8x16_t sw = vld1q_s8(&g_nnue.out_weight[i]);
+            int16x8_t xl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ux)));
+            int16x8_t xh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ux)));
+            int16x8_t wl = vmovl_s8(vget_low_s8(sw));
+            int16x8_t wh = vmovl_s8(vget_high_s8(sw));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xl), vget_low_s16(wl));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xl), vget_high_s16(wl));
+            vacc0 = vmlal_s16(vacc0, vget_low_s16(xh), vget_low_s16(wh));
+            vacc1 = vmlal_s16(vacc1, vget_high_s16(xh), vget_high_s16(wh));
+        }
+        out += vaddvq_s32(vaddq_s32(vacc0, vacc1));
+    }
+#else
     for (int i = 0; i < HALFKP_L3; i++) {
         out += (int32_t)x3[i] * (int32_t)g_nnue.out_weight[i];
     }
+#endif
     return (int)(((int64_t)out * g_nnue.eval_scale) / (HALFKP_QA * HALFKP_QB));
 }
 
-static inline int nnue_evaluate_state(const NNUEState *st, int turn) {
+static inline int nnue_evaluate_state(
+    NNUEState *st,
+    const int8_t *pieces,
+    const int8_t hands[2][8],
+    const int king_sq[2],
+    int turn
+) {
+    nnue_ensure_computed(st, pieces, hands, king_sq, 0);
+    nnue_ensure_computed(st, pieces, hands, king_sq, 1);
     int p = (st->ply < HALFKP_MAX_STACK) ? st->ply : (HALFKP_MAX_STACK - 1);
     if (turn == 0) {
         return nnue_forward_acc(st->acc[p][0], st->acc[p][1]);

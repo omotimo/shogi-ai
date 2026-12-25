@@ -370,6 +370,7 @@ static void init_tables(void) {
 typedef struct {
     uint32_t move;
     uint64_t prev_hash;
+    int prev_material;
     int8_t old_ksq_b;
     int8_t old_ksq_w;
     int8_t cap_hand_pt;
@@ -381,6 +382,7 @@ typedef struct {
     int8_t hands[2][8];
     int turn;
     int king_sq[2];
+    int material;
     uint64_t hash;
     int ply;
 
@@ -506,6 +508,7 @@ static void make_move(Board *b, uint32_t m) {
     UndoEntry *u = &b->undo[b->hist_len];
     u->move = m;
     u->prev_hash = b->hash;
+    u->prev_material = b->material;
     u->old_ksq_b = (int8_t)b->king_sq[0];
     u->old_ksq_w = (int8_t)b->king_sq[1];
     u->cap_hand_pt = 0;
@@ -515,6 +518,7 @@ static void make_move(Board *b, uint32_t m) {
     int is_drop = (from_sq >= 81);
     int placed = p;
     int old_drop_cnt = 0;
+    int sign = (color == BLACK) ? 1 : -1;
 
     if (is_drop) {
         int pt = from_sq - DROP_OFFSET;
@@ -523,6 +527,7 @@ static void make_move(Board *b, uint32_t m) {
         h ^= ZOBRIST_HAND[color][pt][old_drop_cnt] ^ ZOBRIST_HAND[color][pt][old_drop_cnt - 1];
         b->pieces[to_sq] = (int8_t)p;
         h ^= ZOBRIST_BOARD[p][to_sq];
+        b->material += sign * (PIECE_VALUE[pt] - HAND_VALUE[pt]);
     } else {
         b->pieces[from_sq] = EMPTY;
         h ^= ZOBRIST_BOARD[p][from_sq];
@@ -534,10 +539,14 @@ static void make_move(Board *b, uint32_t m) {
             h ^= ZOBRIST_HAND[color][cpt][old_cnt] ^ ZOBRIST_HAND[color][cpt][old_cnt + 1];
             u->cap_hand_pt = (int8_t)cpt;
             u->old_cap_cnt = (int8_t)old_cnt;
+            b->material += sign * (PIECE_VALUE[cap & PIECE_TYPE_MASK] + HAND_VALUE[cpt]);
         }
         placed = promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p;
         b->pieces[to_sq] = (int8_t)placed;
         h ^= ZOBRIST_BOARD[placed][to_sq];
+        if (promo) {
+            b->material += sign * (PIECE_VALUE[placed & PIECE_TYPE_MASK] - PIECE_VALUE[p & PIECE_TYPE_MASK]);
+        }
         if ((p & PIECE_TYPE_MASK) == KING) {
             b->king_sq[color] = to_sq;
         }
@@ -554,8 +563,6 @@ static void make_move(Board *b, uint32_t m) {
     if (b->nnue && g_nnue_loaded) {
         nnue_push_move(
             b->nnue,
-            b->pieces,
-            b->hands,
             b->king_sq,
             color,
             is_drop,
@@ -601,6 +608,7 @@ static void unmake_move(Board *b) {
 
     b->king_sq[0] = u->old_ksq_b;
     b->king_sq[1] = u->old_ksq_w;
+    b->material = u->prev_material;
     b->hash = u->prev_hash;
 }
 
@@ -1113,33 +1121,25 @@ static inline void mark_atk(uint8_t *ac, uint8_t *am, int to_sq, uint8_t tier) {
 }
 
 static inline int evaluate_material_only(const Board *b) {
-    int mat = 0;
-    const int8_t *pieces = b->pieces;
-    for (int sq = 0; sq < NUM_SQ; sq++) {
-        int p = pieces[sq];
-        if (!p) continue;
-        int pt = p & PIECE_TYPE_MASK;
-        if (pt == KING) continue;
-        int v = PIECE_VALUE[pt];
-        mat += (p >> 4) == BLACK ? v : -v;
-    }
-    for (int pt = 1; pt <= 7; pt++) {
-        mat += (b->hands[BLACK][pt] - b->hands[WHITE][pt]) * HAND_VALUE[pt];
-    }
-    return (b->turn == BLACK) ? mat : -mat;
+    return (b->turn == BLACK) ? b->material : -b->material;
 }
 
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
         int mat = evaluate_material_only(b);
+        int res;
         if (b->nnue) {
-            return mat + nnue_evaluate_state(b->nnue, b->turn);
+            res = nnue_evaluate_state(b->nnue, b->pieces, b->hands, b->king_sq, b->turn);
+        } else {
+            int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
+            int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+            nnue_refresh_perspective(acc_own, b->pieces, b->hands, b->king_sq, b->turn);
+            nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
+            res = nnue_forward_acc(acc_own, acc_opp);
         }
-        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
-        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
-        nnue_refresh_perspective(acc_own, b->pieces, b->hands, b->king_sq, b->turn);
-        nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
-        return mat + nnue_forward_acc(acc_own, acc_opp);
+        if (res > 500) res = 500;
+        else if (res < -500) res = -500;
+        return mat + res;
     }
     int mg = 0, eg = 0;
     int phase = 0; /* max 24 */
@@ -2790,18 +2790,28 @@ static void load_board(Board *b, const int8_t *pieces, const int8_t *hands_flat,
     memset(b, 0, sizeof(Board));
     b->king_sq[0] = -1;
     b->king_sq[1] = -1;
+    int mat = 0;
     for (int sq = 0; sq < NUM_SQ; sq++) {
         int p = pieces[sq];
         b->pieces[sq] = (int8_t)p;
-        if ((p & PIECE_TYPE_MASK) == KING) {
+        if (!p) continue;
+        int pt = p & PIECE_TYPE_MASK;
+        if (pt == KING) {
             b->king_sq[p >> 4] = sq;
+        } else {
+            mat += ((p >> 4) == BLACK) ? PIECE_VALUE[pt] : -PIECE_VALUE[pt];
         }
     }
     for (int c = 0; c < 2; c++) {
         for (int pt = 0; pt < 8; pt++) {
-            b->hands[c][pt] = hands_flat[c * 8 + pt];
+            int cnt = hands_flat[c * 8 + pt];
+            b->hands[c][pt] = (int8_t)cnt;
+            if (pt >= 1 && pt <= 7) {
+                mat += (c == BLACK) ? (cnt * HAND_VALUE[pt]) : -(cnt * HAND_VALUE[pt]);
+            }
         }
     }
+    b->material = mat;
     b->turn = turn;
     b->ply = ply;
     b->hash = compute_full_hash(b);
@@ -2852,7 +2862,7 @@ int core_verify_nnue_incremental(
 
     int ok = 1;
     for (int i = 0; i < n_moves; i++) {
-        int inc_val = nnue_evaluate_state(st, b.turn);
+        int inc_val = nnue_evaluate_state(st, b.pieces, b.hands, b.king_sq, b.turn);
         int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
         int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
         nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
@@ -2865,7 +2875,7 @@ int core_verify_nnue_incremental(
         make_move(&b, moves[i]);
     }
     if (ok == 1) {
-        int inc_val = nnue_evaluate_state(st, b.turn);
+        int inc_val = nnue_evaluate_state(st, b.pieces, b.hands, b.king_sq, b.turn);
         int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
         int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
         nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
