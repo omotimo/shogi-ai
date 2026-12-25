@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -59,11 +60,39 @@ def load_openings(path: str | Path) -> list[str]:
     return sfens or [STARTPOS_SFEN]
 
 
+def _parse_env_pairs(pairs: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Invalid env spec '{item}' (expected KEY=VALUE)")
+        k, v = item.split("=", 1)
+        env[k.strip()] = v
+    return env
+
+
 class IsolatedUSIEngine:
     """Wraps run_usi.py in an isolated subprocess so C globals never collide."""
 
-    def __init__(self, eval_type: str, nnue_path: str, threads: int, tt_size: int = 131072) -> None:
-        cmd = [sys.executable, "-u", str(ROOT / "run_usi.py")]
+    def __init__(
+        self,
+        eval_type: str,
+        nnue_path: str,
+        threads: int,
+        tt_size: int = 131072,
+        lib_path: str = "",
+        cwd: str | Path = ROOT,
+        extra_env: Optional[dict[str, str]] = None,
+    ) -> None:
+        work_dir = Path(cwd).resolve()
+        cmd = [sys.executable, "-u", str(work_dir / "run_usi.py")]
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        if lib_path:
+            resolved_lib = Path(lib_path).resolve()
+            if not resolved_lib.is_file():
+                raise FileNotFoundError(f"Native library not found: {resolved_lib}")
+            env["SHOGI_CORE_LIB"] = str(resolved_lib)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -71,7 +100,8 @@ class IsolatedUSIEngine:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
-            cwd=str(ROOT),
+            cwd=str(work_dir),
+            env=env,
         )
         self._send("usi")
         self._wait_for("usiok")
@@ -143,6 +173,12 @@ def main() -> None:
     parser.add_argument("--test", choices=["classical", "nnue", "fast"], default="fast")
     parser.add_argument("--base-nnue", default="")
     parser.add_argument("--test-nnue", default="")
+    parser.add_argument("--base-lib", default="", help="Path to compiled libshogi_core dylib/so for base")
+    parser.add_argument("--test-lib", default="", help="Path to compiled libshogi_core dylib/so for test")
+    parser.add_argument("--base-cwd", default=str(ROOT), help="Working directory / repo root for base engine")
+    parser.add_argument("--test-cwd", default=str(ROOT), help="Working directory / repo root for test engine")
+    parser.add_argument("--base-env", action="append", default=[], help="Extra KEY=VAL env var for base (repeatable)")
+    parser.add_argument("--test-env", action="append", default=[], help="Extra KEY=VAL env var for test (repeatable)")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--base-threads", type=int, default=0, help="Override threads for base (0 = --threads)")
     parser.add_argument("--test-threads", type=int, default=0, help="Override threads for test (0 = --threads)")
@@ -163,8 +199,22 @@ def main() -> None:
     lower_bound = math.log(beta / (1.0 - alpha))
     upper_bound = math.log((1.0 - beta) / alpha)
 
-    base_eng = IsolatedUSIEngine(args.base, args.base_nnue, base_threads)
-    test_eng = IsolatedUSIEngine(args.test, args.test_nnue, test_threads)
+    base_eng = IsolatedUSIEngine(
+        args.base,
+        args.base_nnue,
+        base_threads,
+        lib_path=args.base_lib,
+        cwd=args.base_cwd,
+        extra_env=_parse_env_pairs(args.base_env),
+    )
+    test_eng = IsolatedUSIEngine(
+        args.test,
+        args.test_nnue,
+        test_threads,
+        lib_path=args.test_lib,
+        cwd=args.test_cwd,
+        extra_env=_parse_env_pairs(args.test_env),
+    )
     evaluator = ClassicalEvaluator()
 
     wins = losses = draws = 0

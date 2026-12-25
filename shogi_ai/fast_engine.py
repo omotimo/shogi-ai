@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -22,9 +23,9 @@ _DEFAULT_LIB_PATH = _NATIVE_DIR / _DEFAULT_LIB_NAME
 class _NativeCore:
     def __init__(self, lib_path: Path = _DEFAULT_LIB_PATH, tt_mb: int = 64) -> None:
         if not lib_path.is_file():
-            # Fallback check for alternate extension
+            # Fallback check for alternate extension only when using the default path
             alt = _NATIVE_DIR / ("libshogi_core.so" if sys.platform == "darwin" else "libshogi_core.dylib")
-            if alt.is_file():
+            if lib_path == _DEFAULT_LIB_PATH and alt.is_file():
                 lib_path = alt
             else:
                 raise FileNotFoundError(
@@ -105,7 +106,9 @@ _SHARED_CORE: Optional[_NativeCore] = None
 def _get_core(tt_mb: int = 64) -> _NativeCore:
     global _SHARED_CORE
     if _SHARED_CORE is None:
-        _SHARED_CORE = _NativeCore(tt_mb=tt_mb)
+        env_lib = os.environ.get("SHOGI_CORE_LIB", "").strip()
+        lib_path = Path(env_lib) if env_lib else _DEFAULT_LIB_PATH
+        _SHARED_CORE = _NativeCore(lib_path=lib_path, tt_mb=tt_mb)
     return _SHARED_CORE
 
 
