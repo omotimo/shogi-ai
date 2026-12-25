@@ -1,9 +1,9 @@
 {
-  "label": "v6_fast_movegen",
+  "label": "v6_fast_movegen_mate3",
   "eval": "fast",
   "nnue_path": "",
   "threads": 4,
   "tt_mb": 128,
   "delay_ms": 1500,
-  "notes": "Promoted 95c0e6f (056833b bitmask is_square_attacked + check_hist reuse: exact parity 0/10, +21.8% 1T CPU-time NPS, 39/39 tests OK). Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py."
+  "notes": "Promoted 16e8048 (fast Mate-3 solver: +96 Elo, 25-14-1 on 40g fixed-node SPRT @ 15k nodes/move) on top of v6_fast_movegen + v2/Finny/4-row SDOT. Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py."
 }
