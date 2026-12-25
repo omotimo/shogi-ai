@@ -186,6 +186,10 @@ class USIProtocol:
             else:
                 self._send(f"bestmove {board_snap.move_to_usi(res.best_move)}")
 
+        try:
+            threading.stack_size(8 * 1024 * 1024)
+        except (ValueError, RuntimeError):
+            pass
         self._search_thread = threading.Thread(target=worker, daemon=True)
         self._search_thread.start()
 

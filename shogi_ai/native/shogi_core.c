@@ -1112,16 +1112,34 @@ static inline void mark_atk(uint8_t *ac, uint8_t *am, int to_sq, uint8_t tier) {
     if (tier < am[to_sq]) am[to_sq] = tier;
 }
 
+static inline int evaluate_material_only(const Board *b) {
+    int mat = 0;
+    const int8_t *pieces = b->pieces;
+    for (int sq = 0; sq < NUM_SQ; sq++) {
+        int p = pieces[sq];
+        if (!p) continue;
+        int pt = p & PIECE_TYPE_MASK;
+        if (pt == KING) continue;
+        int v = PIECE_VALUE[pt];
+        mat += (p >> 4) == BLACK ? v : -v;
+    }
+    for (int pt = 1; pt <= 7; pt++) {
+        mat += (b->hands[BLACK][pt] - b->hands[WHITE][pt]) * HAND_VALUE[pt];
+    }
+    return (b->turn == BLACK) ? mat : -mat;
+}
+
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
+        int mat = evaluate_material_only(b);
         if (b->nnue) {
-            return nnue_evaluate_state(b->nnue, b->turn);
+            return mat + nnue_evaluate_state(b->nnue, b->turn);
         }
         int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
         int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
         nnue_refresh_perspective(acc_own, b->pieces, b->hands, b->king_sq, b->turn);
         nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
-        return nnue_forward_acc(acc_own, acc_opp);
+        return mat + nnue_forward_acc(acc_own, acc_opp);
     }
     int mg = 0, eg = 0;
     int phase = 0; /* max 24 */
@@ -1891,6 +1909,8 @@ static inline double now_ms(void) {
 #define EVAL_CACHE_MASK (EVAL_CACHE_SIZE - 1)
 #define CONT_HIST_STRIDE (16 * NUM_SQ)
 #define CONT_HIST_SIZE (CONT_HIST_STRIDE * CONT_HIST_STRIDE)
+#define CORR_HIST_SIZE 16384
+#define CORR_HIST_MASK (CORR_HIST_SIZE - 1)
 
 typedef struct {
     int thread_id;
@@ -1909,6 +1929,8 @@ typedef struct {
     uint32_t killers[MAX_PLY][2];
     uint32_t countermove[32][NUM_SQ];
     int history[32][NUM_SQ];
+    int cap_hist[32][NUM_SQ][16];
+    int16_t corr_hist[2][CORR_HIST_SIZE];
     int16_t *cont_hist;
     int eval_stack[MAX_PLY];
 
@@ -1973,6 +1995,32 @@ static inline int get_cont_history(const SearchWorker *w, uint32_t prev_move, ui
     return (int)w->cont_hist[prev_idx * CONT_HIST_STRIDE + cur_idx];
 }
 
+static inline uint32_t corr_hash_idx(const Board *b) {
+    uint64_t x = (uint64_t)(b->king_sq[0] + 1) * 0x9E3779B97F4A7C15ULL;
+    x ^= (uint64_t)(b->king_sq[1] + 1) * 0xBF58476D1CE4E5B9ULL;
+    x ^= (uint64_t)(b->turn) * 0x94D049BB133111EBULL;
+    for (int pt = 1; pt <= 7; pt++) {
+        x ^= (uint64_t)(b->hands[0][pt] * 17 + b->hands[1][pt]) * (0x100000001B3ULL * (uint64_t)pt);
+    }
+    x ^= (x >> 30);
+    x *= 0xBF58476D1CE4E5B9ULL;
+    return (uint32_t)(x & CORR_HIST_MASK);
+}
+
+static inline void update_corr_history(SearchWorker *w, const Board *b, int depth, int diff) {
+    uint32_t idx = corr_hash_idx(b);
+    int weight = depth * depth + 1;
+    if (weight > 64) weight = 64;
+    int target = diff * 64;
+    if (target > 12800) target = 12800;
+    else if (target < -12800) target = -12800;
+    int cur = (int)w->corr_hist[b->turn][idx];
+    int next = (cur * (256 - weight) + target * weight) / 256;
+    if (next > 12800) next = 12800;
+    else if (next < -12800) next = -12800;
+    w->corr_hist[b->turn][idx] = (int16_t)next;
+}
+
 static inline int mvv_lva(uint32_t m) {
     int cap = move_captured(m);
     int score = 0;
@@ -2009,10 +2057,11 @@ static void score_moves(
                 s = see_move(b, m);
             }
             sees[i] = s;
+            int ch = cap ? (w->cap_hist[move_piece(m)][move_to_sq(m)][cap & PIECE_TYPE_MASK] / 8) : 0;
             if (s >= 0) {
-                scores[i] = 2000000 + mvv_lva(m);
+                scores[i] = 2000000 + mvv_lva(m) + ch;
             } else {
-                scores[i] = -1000000 + s;
+                scores[i] = -1000000 + s + ch;
             }
         } else if (m == k0) {
             scores[i] = 1500000;
@@ -2157,7 +2206,90 @@ static int quiescence(SearchWorker *w, int alpha, int beta, int ply, int qply) {
     return best_score;
 }
 
-static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int allow_null, uint32_t prev_move) {
+static uint32_t find_mate1_drop(Board *b) {
+    int me = b->turn;
+    int opp = me ^ 1;
+    int opp_ksq = b->king_sq[opp];
+    if (opp_ksq < 0) return MOVE_NONE;
+    const int8_t *hand = b->hands[me];
+    if (hand[GOLD] == 0 && hand[SILVER] == 0 && hand[ROOK] == 0 &&
+        hand[BISHOP] == 0 && hand[KNIGHT] == 0 && hand[LANCE] == 0) {
+        return MOVE_NONE;
+    }
+
+    int kr = opp_ksq / 9;
+    int kf = opp_ksq % 9;
+    uint32_t cands[24];
+    int nc = 0;
+
+    if (hand[GOLD] > 0) {
+        const StepList *sl = &ATT_GOLD_FROM[opp][opp_ksq];
+        for (int i = 0; i < sl->count; i++) {
+            int sq = sl->sq[i];
+            if (b->pieces[sq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + GOLD, sq, 0, make_piece(me, GOLD), 0);
+            }
+        }
+    }
+    if (hand[SILVER] > 0) {
+        const StepList *sl = &ATT_SILVER_FROM[opp][opp_ksq];
+        for (int i = 0; i < sl->count; i++) {
+            int sq = sl->sq[i];
+            if (b->pieces[sq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + SILVER, sq, 0, make_piece(me, SILVER), 0);
+            }
+        }
+    }
+    if (hand[ROOK] > 0) {
+        const StepList *sl = &ORTHO_STEPS[opp][opp_ksq];
+        for (int i = 0; i < sl->count; i++) {
+            int sq = sl->sq[i];
+            if (b->pieces[sq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + ROOK, sq, 0, make_piece(me, ROOK), 0);
+            }
+        }
+    }
+    if (hand[BISHOP] > 0) {
+        const StepList *sl = &DIAG_STEPS[opp][opp_ksq];
+        for (int i = 0; i < sl->count; i++) {
+            int sq = sl->sq[i];
+            if (b->pieces[sq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + BISHOP, sq, 0, make_piece(me, BISHOP), 0);
+            }
+        }
+    }
+    if (hand[KNIGHT] > 0) {
+        const StepList *sl = &ATT_KNIGHT_FROM[opp][opp_ksq];
+        for (int i = 0; i < sl->count; i++) {
+            int sq = sl->sq[i];
+            int r = sq / 9;
+            if ((me == BLACK && r < 2) || (me == WHITE && r > 6)) continue;
+            if (b->pieces[sq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + KNIGHT, sq, 0, make_piece(me, KNIGHT), 0);
+            }
+        }
+    }
+    if (hand[LANCE] > 0) {
+        int lr = (me == BLACK) ? (kr + 1) : (kr - 1);
+        if (lr >= 0 && lr < 9) {
+            int lsq = lr * 9 + kf;
+            if (!((me == BLACK && lr == 0) || (me == WHITE && lr == 8)) && b->pieces[lsq] == EMPTY && nc < 24) {
+                cands[nc++] = encode_move(DROP_OFFSET + LANCE, lsq, 0, make_piece(me, LANCE), 0);
+            }
+        }
+    }
+
+    for (int i = 0; i < nc; i++) {
+        uint32_t m = cands[i];
+        make_move(b, m);
+        int mated = !has_legal_move(b);
+        unmake_move(b);
+        if (mated) return m;
+    }
+    return MOVE_NONE;
+}
+
+static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int allow_null, uint32_t prev_move, uint32_t excluded_move) {
     w->nodes++;
     if (check_stop(w)) return 0;
 
@@ -2180,9 +2312,10 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
     }
 
     uint64_t h = b->hash;
-    int tt_depth = 0, tt_score = 0, tt_flag = 0;
+    int tt_depth = 0, tt_score = 0, tt_flag = 0, tt_hit = 0;
     uint32_t tt_move = MOVE_NONE;
-    if (tt_probe(h, &tt_depth, &tt_score, &tt_flag, &tt_move)) {
+    if (excluded_move == MOVE_NONE && tt_probe(h, &tt_depth, &tt_score, &tt_flag, &tt_move)) {
+        tt_hit = 1;
         if (!is_pv && tt_depth >= depth) {
             int adj = score_from_tt(tt_score, ply);
             if (tt_flag == TT_EXACT) return adj;
@@ -2192,11 +2325,28 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
     }
 
     /* Internal Iterative Reduction (IIR) */
-    if (depth >= 4 && tt_move == MOVE_NONE && !in_chk) {
+    if (excluded_move == MOVE_NONE && depth >= 4 && tt_move == MOVE_NONE && !in_chk) {
         depth--;
     }
 
-    int static_eval = in_chk ? -INF : eval_cached(w, b);
+    /* Fast 1-ply non-pawn drop mate check */
+    if (excluded_move == MOVE_NONE && !in_chk && depth <= 2 && abs(beta) < MATE_THRESHOLD) {
+        uint32_t mate_m = find_mate1_drop(b);
+        if (mate_m != MOVE_NONE) {
+            int mscore = MATE_SCORE - (ply + 1);
+            tt_store(h, depth, score_to_tt(mscore, ply), TT_EXACT, mate_m);
+            return mscore;
+        }
+    }
+
+    int raw_eval = in_chk ? -INF : eval_cached(w, b);
+    int static_eval = raw_eval;
+    if (!in_chk) {
+        int corr = (int)w->corr_hist[b->turn][corr_hash_idx(b)] / 64;
+        if (corr > 200) corr = 200;
+        else if (corr < -200) corr = -200;
+        static_eval += corr;
+    }
     if (ply < MAX_PLY) w->eval_stack[ply] = static_eval;
     int improving = 0;
     if (!in_chk && ply >= 2 && ply < MAX_PLY && w->eval_stack[ply - 2] > -INF + 100) {
@@ -2204,13 +2354,13 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
     }
 
     /* Reverse Futility Pruning (RFP) */
-    if (!is_pv && !in_chk && depth <= 4 && abs(beta) < MATE_THRESHOLD) {
+    if (excluded_move == MOVE_NONE && !is_pv && !in_chk && depth <= 4 && abs(beta) < MATE_THRESHOLD) {
         int rfp_margin = 105 * depth - (improving ? 35 : 0);
         if (static_eval - rfp_margin >= beta) return static_eval;
     }
 
     /* Razoring */
-    if (!is_pv && !in_chk && depth <= 2 && abs(alpha) < MATE_THRESHOLD) {
+    if (excluded_move == MOVE_NONE && !is_pv && !in_chk && depth <= 2 && abs(alpha) < MATE_THRESHOLD) {
         if (static_eval + 260 + 180 * (depth - 1) <= alpha) {
             int q = quiescence(w, alpha, alpha + 1, ply, 0);
             if (w->aborted) return 0;
@@ -2219,17 +2369,17 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
     }
 
     /* Null Move Pruning (NMP) */
-    if (allow_null && !is_pv && !in_chk && depth >= 3 && abs(beta) < MATE_THRESHOLD && static_eval >= beta) {
+    if (excluded_move == MOVE_NONE && allow_null && !is_pv && !in_chk && depth >= 3 && abs(beta) < MATE_THRESHOLD && static_eval >= beta) {
         int r = 2 + depth / 5 + ((static_eval - beta > 250) ? 1 : 0);
         make_null_move(b);
-        int score = -pvs(w, depth - 1 - r, -beta, -beta + 1, ply + 1, 0, MOVE_NONE);
+        int score = -pvs(w, depth - 1 - r, -beta, -beta + 1, ply + 1, 0, MOVE_NONE, MOVE_NONE);
         unmake_null_move(b);
         if (w->aborted) return 0;
         if (score >= beta) return (score >= MATE_THRESHOLD) ? beta : score;
     }
 
     /* ProbCut */
-    if (!is_pv && !in_chk && depth >= 5 && abs(beta) < MATE_THRESHOLD) {
+    if (excluded_move == MOVE_NONE && !is_pv && !in_chk && depth >= 5 && abs(beta) < MATE_THRESHOLD) {
         int pc_beta = beta + 220;
         if (pc_beta < MATE_THRESHOLD && static_eval + 2600 >= pc_beta) {
             int need = pc_beta - static_eval;
@@ -2250,7 +2400,7 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                 make_move(b, m);
                 int q = -quiescence(w, -pc_beta, -pc_beta + 1, ply + 1, 0);
                 if (!w->aborted && q >= pc_beta) {
-                    int ps = -pvs(w, depth - 4, -pc_beta, -pc_beta + 1, ply + 1, 1, m);
+                    int ps = -pvs(w, depth - 4, -pc_beta, -pc_beta + 1, ply + 1, 1, m, MOVE_NONE);
                     unmake_move(b);
                     if (w->aborted) return 0;
                     if (ps >= pc_beta) {
@@ -2279,53 +2429,72 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
 
     uint32_t quiet_tried[MAX_MOVES];
     int quiet_cnt = 0;
+    uint32_t cap_tried[MAX_MOVES];
+    int cap_cnt = 0;
 
     int orig_alpha = alpha;
     int best_score = -INF;
-    uint32_t best_move = moves[0];
+    uint32_t best_move = MOVE_NONE;
+    int searched_cnt = 0;
 
     for (int i = 0; i < n; i++) {
         int move_see = 0;
         uint32_t m = pick_best_move_ex(moves, scores, sees, i, n, &move_see);
-        int is_tactical = (move_captured(m) != 0) || move_is_promote(m);
+        if (m == excluded_move) continue;
+        int is_cap = (move_captured(m) != 0);
+        int is_tactical = is_cap || move_is_promote(m);
         int is_special_quiet = (m == k0 || m == k1 || m == cm);
 
         /* Shallow futility pruning & zero-overhead LMP on late quiet moves/drops */
         if (!is_pv && !in_chk && !is_tactical && !is_special_quiet && depth <= 3 &&
             abs(alpha) < MATE_THRESHOLD) {
-            if (depth <= 2 && i >= (improving ? 5 : 3) &&
+            if (depth <= 2 && searched_cnt >= (improving ? 5 : 3) &&
                 static_eval + 150 * depth + (improving ? 60 : 0) <= alpha) {
                 continue;
             }
-            if (i >= ((improving ? 6 : 3) + depth * depth * 3)) {
+            if (searched_cnt >= ((improving ? 6 : 3) + depth * depth * 3)) {
                 continue;
             }
         }
 
         /* Conservative SEE pruning on clearly losing captures at shallow depth */
-        if (!is_pv && !in_chk && is_tactical && depth <= 2 && i >= 1 &&
+        if (!is_pv && !in_chk && is_tactical && depth <= 2 && searched_cnt >= 1 &&
             abs(alpha) < MATE_THRESHOLD && move_see < -120 * depth * depth) {
             continue;
         }
 
+        /* Singular Extension for TT move */
+        int ext = 0;
+        if (m == tt_move && excluded_move == MOVE_NONE && tt_hit &&
+            depth >= 7 && tt_depth >= depth - 3 && tt_flag != TT_UPPER &&
+            abs(tt_score) < MATE_THRESHOLD && ply < w->iter_depth * 2) {
+            int s_beta = score_from_tt(tt_score, ply) - 2 * depth;
+            if (s_beta > -MATE_THRESHOLD) {
+                int s_val = pvs(w, (depth - 1) / 2, s_beta - 1, s_beta, ply, allow_null, prev_move, m);
+                if (w->aborted) return 0;
+                if (s_val < s_beta) ext = 1;
+            }
+        }
+
         int drop_bad = 0;
-        if (!is_pv && depth >= 3 && i >= 3 && !in_chk && !is_tactical && move_is_drop(m)) {
+        if (!is_pv && depth >= 3 && searched_cnt >= 3 && !in_chk && !is_tactical && move_is_drop(m)) {
             int to_sq = move_to_sq(m);
             if (is_square_attacked(b, to_sq, b->turn ^ 1)) {
                 drop_bad = (see_move(b, m) < 0);
             }
         }
 
+        int new_depth = depth - 1 + ext;
         make_move(b, m);
         int gives_chk = b->check_hist[b->hist_len];
         int score;
-        if (i == 0) {
-            score = -pvs(w, depth - 1, -beta, -alpha, ply + 1, 1, m);
+        if (searched_cnt == 0) {
+            score = -pvs(w, new_depth, -beta, -alpha, ply + 1, 1, m, MOVE_NONE);
         } else {
             int red = 0;
-            if (depth >= 3 && i >= 3 && !in_chk && !is_tactical && !gives_chk) {
+            if (depth >= 3 && searched_cnt >= 3 && !in_chk && !is_tactical && !gives_chk) {
                 int ld = (depth < 63) ? depth : 63;
-                int lm = (i < 63) ? i : 63;
+                int lm = (searched_cnt < 63) ? searched_cnt : 63;
                 red = LMR_TABLE[ld][lm];
                 if (is_pv) red--;
                 if (!improving) red++;
@@ -2333,25 +2502,27 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                 red -= (w->history[move_piece(m)][move_to_sq(m)] + get_cont_history(w, prev_move, m)) / 10000;
                 if (drop_bad) red++;
                 if (red < 0) red = 0;
-                if (red >= depth) red = depth - 1;
+                if (red >= new_depth) red = new_depth - 1;
             }
-            score = -pvs(w, depth - 1 - red, -alpha - 1, -alpha, ply + 1, 1, m);
+            score = -pvs(w, new_depth - red, -alpha - 1, -alpha, ply + 1, 1, m, MOVE_NONE);
             if (!w->aborted && score > alpha && red > 0) {
-                score = -pvs(w, depth - 1, -alpha - 1, -alpha, ply + 1, 1, m);
+                score = -pvs(w, new_depth, -alpha - 1, -alpha, ply + 1, 1, m, MOVE_NONE);
             }
             if (!w->aborted && score > alpha && score < beta) {
-                score = -pvs(w, depth - 1, -beta, -alpha, ply + 1, 1, m);
+                score = -pvs(w, new_depth, -beta, -alpha, ply + 1, 1, m, MOVE_NONE);
             }
         }
         unmake_move(b);
         if (w->aborted) return 0;
 
-        if (score > best_score) {
+        searched_cnt++;
+        if (best_move == MOVE_NONE || score > best_score) {
             best_score = score;
             best_move = m;
         }
         if (score > alpha) alpha = score;
         if (alpha >= beta) {
+            int bonus = depth * depth * 32;
             if (!is_tactical) {
                 if (ply < MAX_PLY && w->killers[ply][0] != m) {
                     w->killers[ply][1] = w->killers[ply][0];
@@ -2360,7 +2531,6 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                 if (prev_move != MOVE_NONE) {
                     w->countermove[move_piece(prev_move)][move_to_sq(prev_move)] = m;
                 }
-                int bonus = depth * depth * 32;
                 update_history(&w->history[move_piece(m)][move_to_sq(m)], bonus);
                 update_cont_history(w, prev_move, m, bonus);
                 for (int q = 0; q < quiet_cnt; q++) {
@@ -2368,16 +2538,37 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
                     update_history(&w->history[move_piece(qm)][move_to_sq(qm)], -bonus);
                     update_cont_history(w, prev_move, qm, -bonus);
                 }
+            } else if (is_cap) {
+                int cpt = move_captured(m) & PIECE_TYPE_MASK;
+                update_history(&w->cap_hist[move_piece(m)][move_to_sq(m)][cpt], bonus);
+                for (int c = 0; c < cap_cnt; c++) {
+                    uint32_t cmv = cap_tried[c];
+                    int ccpt = move_captured(cmv) & PIECE_TYPE_MASK;
+                    update_history(&w->cap_hist[move_piece(cmv)][move_to_sq(cmv)][ccpt], -bonus);
+                }
             }
             break;
         }
         if (!is_tactical && quiet_cnt < MAX_MOVES) {
             quiet_tried[quiet_cnt++] = m;
+        } else if (is_cap && cap_cnt < MAX_MOVES) {
+            cap_tried[cap_cnt++] = m;
         }
     }
 
+    if (best_move == MOVE_NONE) {
+        return alpha;
+    }
+
     int flag = (best_score <= orig_alpha) ? TT_UPPER : ((best_score >= beta) ? TT_LOWER : TT_EXACT);
-    tt_store(h, depth, score_to_tt(best_score, ply), flag, best_move);
+    if (excluded_move == MOVE_NONE) {
+        tt_store(h, depth, score_to_tt(best_score, ply), flag, best_move);
+        if (!in_chk && abs(best_score) < MATE_THRESHOLD && move_captured(best_move) == 0 && !move_is_promote(best_move)) {
+            if (flag == TT_EXACT || (flag == TT_LOWER && best_score > raw_eval) || (flag == TT_UPPER && best_score < raw_eval)) {
+                update_corr_history(w, b, depth, best_score - raw_eval);
+            }
+        }
+    }
     return best_score;
 }
 
@@ -2478,19 +2669,19 @@ static void *worker_entry(void *arg) {
                 int gives_chk = b->check_hist[b->hist_len];
                 int score;
                 if (i == 0) {
-                    score = -pvs(w, depth - 1, -beta, -a, 1, 1, m);
+                    score = -pvs(w, depth - 1, -beta, -a, 1, 1, m, MOVE_NONE);
                 } else {
                     int red = 0;
                     if (depth >= 4 && i >= 6 && !root_in_chk && !is_tactical && !gives_chk) {
                         red = (i >= 16 && depth >= 6) ? 2 : 1;
                         if (red >= depth) red = depth - 1;
                     }
-                    score = -pvs(w, depth - 1 - red, -a - 1, -a, 1, 1, m);
+                    score = -pvs(w, depth - 1 - red, -a - 1, -a, 1, 1, m, MOVE_NONE);
                     if (!w->aborted && score > a && red > 0) {
-                        score = -pvs(w, depth - 1, -a - 1, -a, 1, 1, m);
+                        score = -pvs(w, depth - 1, -a - 1, -a, 1, 1, m, MOVE_NONE);
                     }
                     if (!w->aborted && score > a && score < beta) {
-                        score = -pvs(w, depth - 1, -beta, -a, 1, 1, m);
+                        score = -pvs(w, depth - 1, -beta, -a, 1, 1, m, MOVE_NONE);
                     }
                 }
                 unmake_move(b);
@@ -2583,6 +2774,7 @@ void core_clear_tt(void) {
     if (g_workers) {
         for (int t = 0; t < MAX_THREADS; t++) {
             memset(g_workers[t].eval_key, 0, sizeof(g_workers[t].eval_key));
+            memset(g_workers[t].corr_hist, 0, sizeof(g_workers[t].corr_hist));
             if (g_workers[t].cont_hist) {
                 memset(g_workers[t].cont_hist, 0, CONT_HIST_SIZE * sizeof(int16_t));
             }
@@ -2773,11 +2965,20 @@ void core_search(
         memset(w->killers, 0, sizeof(w->killers));
         memset(w->countermove, 0, sizeof(w->countermove));
         memset(w->history, 0, sizeof(w->history));
+        memset(w->cap_hist, 0, sizeof(w->cap_hist));
         memset(w->eval_stack, 0, sizeof(w->eval_stack));
     }
 
+    pthread_attr_t attr;
+    int has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) {
+        pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    }
     for (int t = 1; t < num_threads; t++) {
-        pthread_create(&threads[t], NULL, worker_entry, &workers[t]);
+        pthread_create(&threads[t], has_attr ? &attr : NULL, worker_entry, &workers[t]);
+    }
+    if (has_attr) {
+        pthread_attr_destroy(&attr);
     }
     worker_entry(&workers[0]);
     atomic_store_explicit(&g_stop_flag, 1, memory_order_relaxed);

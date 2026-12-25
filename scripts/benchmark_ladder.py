@@ -20,10 +20,11 @@ from shogi_ai.fast_engine import FastSearchEngine
 DEFAULT_LADDER_HISTORY = ROOT / "benchmarks" / "ladder_history.jsonl"
 
 DEFAULT_TIERS = [
-    {"name": "FS_L0_n500", "skill": 0, "nodes": 500, "movetime": 0},
-    {"name": "FS_L3_n2000", "skill": 3, "nodes": 2000, "movetime": 0},
     {"name": "FS_L6_n8000", "skill": 6, "nodes": 8000, "movetime": 0},
     {"name": "FS_L10_t100", "skill": 10, "nodes": 0, "movetime": 100},
+    {"name": "FS_L14_t100", "skill": 14, "nodes": 0, "movetime": 100},
+    {"name": "FS_L18_t100", "skill": 18, "nodes": 0, "movetime": 100},
+    {"name": "FS_L20_t150", "skill": 20, "nodes": 0, "movetime": 150},
 ]
 
 

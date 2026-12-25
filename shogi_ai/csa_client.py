@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -124,6 +125,38 @@ def parse_game_summary(lines: list[str]) -> GameSummary:
     return summary
 
 
+def _format_csa_move_with_comment(
+    board: Board,
+    move: int,
+    score_stm: int,
+    pv: list[int],
+    my_turn: int,
+    max_pv: int = 6,
+) -> str:
+    """Format a CSA move with Floodgate evaluation/PV comment (Black's perspective)."""
+    csa_move = board.move_to_csa(move)
+    fg_score = score_stm if my_turn == BLACK else -score_stm
+    fg_score = max(-30000, min(30000, int(fg_score)))
+
+    pv_csa: list[str] = []
+    if len(pv) >= 2:
+        sim = board.copy()
+        try:
+            if sim.is_move_legal(pv[0]):
+                sim.make_move(pv[0])
+                for pm in pv[1 : 1 + max_pv]:
+                    if not sim.is_move_legal(pm):
+                        break
+                    pv_csa.append(sim.move_to_csa(pm))
+                    sim.make_move(pm)
+        except Exception:
+            pv_csa = []
+
+    if pv_csa:
+        return f"{csa_move},'* {fg_score} {' '.join(pv_csa)}"
+    return f"{csa_move},'* {fg_score}"
+
+
 class CSAClient:
     """Connects a SearchEngine directly to a CSA protocol server (e.g., Floodgate)."""
 
@@ -138,6 +171,7 @@ class CSAClient:
         max_moves: int = 512,
         log_dir: str | Path = "games",
         socket_timeout: float = 30.0,
+        enable_ponder: bool = True,
     ) -> None:
         self.engine = engine
         self.host = host
@@ -148,13 +182,55 @@ class CSAClient:
         self.max_moves = max_moves
         self.log_dir = Path(log_dir)
         self.socket_timeout = socket_timeout
+        self.enable_ponder = enable_ponder
 
         self._sock: Optional[socket.socket] = None
         self._rfile = None
         self._stop_requested = False
+        self._ponder_thread: Optional[threading.Thread] = None
 
     def stop(self) -> None:
         self._stop_requested = True
+        self._stop_ponder()
+
+    def _stop_ponder(self) -> None:
+        t = self._ponder_thread
+        if t is not None and t.is_alive():
+            try:
+                self.engine.request_stop()
+            except Exception:
+                pass
+            t.join(timeout=5.0)
+        self._ponder_thread = None
+
+    def _start_ponder(self, board: Board, pv: list[int]) -> None:
+        if not self.enable_ponder or self._stop_requested or len(pv) < 2:
+            return
+        self._stop_ponder()
+        ponder_board = board.copy()
+        try:
+            m0, m1 = pv[0], pv[1]
+            if not ponder_board.is_move_legal(m0):
+                return
+            ponder_board.make_move(m0)
+            if not ponder_board.is_move_legal(m1):
+                return
+            ponder_board.make_move(m1)
+        except Exception:
+            return
+
+        def _worker() -> None:
+            try:
+                self.engine.search(ponder_board, time_limit_ms=60_000, max_depth=32, use_book=False)
+            except Exception:
+                pass
+
+        try:
+            threading.stack_size(8 * 1024 * 1024)
+        except (ValueError, RuntimeError):
+            pass
+        self._ponder_thread = threading.Thread(target=_worker, daemon=True)
+        self._ponder_thread.start()
 
     def _connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self.socket_timeout)
@@ -290,6 +366,8 @@ class CSAClient:
 
             remaining_ms = [summary.total_time_ms, summary.total_time_ms]
             sent_move_pending = False
+            last_pv: list[int] = []
+            last_board_snap: Optional[Board] = None
 
             # Game loop
             while not self._stop_requested:
@@ -312,6 +390,9 @@ class CSAClient:
                             self._send("%TORYO")
                         else:
                             csa_move = board.move_to_csa(res.best_move)
+                            csa_payload = _format_csa_move_with_comment(
+                                board, res.best_move, res.score, res.pv, summary.my_turn
+                            )
                             logger.info(
                                 "Move %s (depth=%d, score=%d, nodes=%d, budget=%dms)",
                                 csa_move,
@@ -320,10 +401,13 @@ class CSAClient:
                                 res.nodes,
                                 budget_ms,
                             )
-                            self._send(csa_move)
+                            self._send(csa_payload)
+                            last_board_snap = board.copy()
+                            last_pv = list(res.pv) if res.pv else []
                         sent_move_pending = True
 
                 line = self._recv_line()
+                self._stop_ponder()
                 if line is None:
                     logger.warning("Server closed connection during game")
                     break
@@ -358,6 +442,11 @@ class CSAClient:
                     recorded_moves.append(line)
                     if mover_color == summary.my_turn:
                         sent_move_pending = False
+                        # Our move was echoed by the server: now it's opponent's turn -> start Ponder!
+                        if self.enable_ponder and last_board_snap is not None and len(last_pv) >= 2:
+                            self._start_ponder(last_board_snap, last_pv)
+                        last_board_snap = None
+                        last_pv = []
 
             try:
                 self._send("LOGOUT")
@@ -367,6 +456,7 @@ class CSAClient:
             self._save_kifu(summary, recorded_moves, result_lines)
             return result_lines
         finally:
+            self._stop_ponder()
             self._close()
 
     def run_forever(self, max_games: int = 0) -> None:

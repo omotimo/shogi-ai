@@ -34,6 +34,7 @@ def main() -> None:
     parser.add_argument("--tt-mb", type=int, default=64, help="Transposition table size in MB for --eval fast")
     parser.add_argument("--nnue-path", default="", help="Path to trained NNUE .npz weights")
     parser.add_argument("--no-book", action="store_true", help="Disable built-in opening book")
+    parser.add_argument("--no-ponder", action="store_true", help="Disable opponent-turn pondering")
     parser.add_argument("--games", type=int, default=0, help="Number of games to play (0 = unlimited)")
     parser.add_argument("--delay-ms", type=int, default=1500, help="Network safety buffer in ms")
     parser.add_argument("--log-dir", default="games", help="Directory to save .csa game records")
@@ -83,6 +84,7 @@ def main() -> None:
         password=args.password,
         delay_ms=args.delay_ms,
         log_dir=args.log_dir,
+        enable_ponder=not args.no_ponder,
     )
 
     stop_count = 0

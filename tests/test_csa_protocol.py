@@ -4,7 +4,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from shogi_ai.csa_client import CSAClient
+from shogi_ai.constants import BLACK, WHITE
+from shogi_ai.csa_client import CSAClient, _format_csa_move_with_comment
 from shogi_ai.eval import ClassicalEvaluator
 from shogi_ai.search import SearchEngine
 
@@ -77,10 +78,11 @@ class _MockCSAServer:
             self.received_lines.append(agree_line)
             self._send(conn, "START:mock_game_001")
 
-            # Turn 1: client (Black) sends a move
+            # Turn 1: client (Black) sends a move (possibly with ,'* <score> comment)
             move1 = rfile.readline().strip()
             self.received_lines.append(move1)
-            self._send(conn, f"{move1},T1")
+            move1_only = move1.split(",", 1)[0]
+            self._send(conn, f"{move1_only},T1")
 
             # Turn 2: server (White) plays -3334FU
             self._send(conn, "-3334FU,T1")
@@ -88,7 +90,8 @@ class _MockCSAServer:
             # Turn 3: client (Black) sends a move
             move3 = rfile.readline().strip()
             self.received_lines.append(move3)
-            self._send(conn, f"{move3},T1")
+            move3_only = move3.split(",", 1)[0]
+            self._send(conn, f"{move3_only},T1")
 
             # End game
             self._send(conn, "#RESIGN")
@@ -122,7 +125,9 @@ class TestCSAClient(unittest.TestCase):
             self.assertTrue(server.received_lines[0].startswith("LOGIN test_bot "))
             self.assertTrue(server.received_lines[1].startswith("AGREE mock_game_001"))
             self.assertTrue(server.received_lines[2].startswith("+"))
+            self.assertIn(",'* ", server.received_lines[2])
             self.assertTrue(server.received_lines[3].startswith("+"))
+            self.assertIn(",'* ", server.received_lines[3])
             self.assertEqual(server.received_lines[4], "LOGOUT")
 
             saved = list(Path(tmpdir).glob("*.csa"))
@@ -131,6 +136,34 @@ class TestCSAClient(unittest.TestCase):
             self.assertIn("N+test_bot", content)
             self.assertIn("-3334FU,T1", content)
             self.assertIn("#WIN", content)
+
+    def test_ponder_starts_and_stops_cleanly(self):
+        from shogi_ai.board import Board
+
+        b = Board()
+        m0 = b.usi_to_move("7g7f")
+        b2 = b.copy()
+        b2.make_move(m0)
+        m1 = b2.usi_to_move("3c3d")
+        engine = SearchEngine(evaluator=ClassicalEvaluator(), use_book=False)
+        client = CSAClient(engine=engine, enable_ponder=True)
+        client._start_ponder(b, [m0, m1])
+        self.assertIsNotNone(client._ponder_thread)
+        client._stop_ponder()
+        self.assertIsNone(client._ponder_thread)
+
+    def test_format_csa_eval_comment_black_and_white(self):
+        from shogi_ai.board import Board
+
+        b = Board()
+        m0 = b.usi_to_move("7g7f")
+        b2 = b.copy()
+        b2.make_move(m0)
+        m1 = b2.usi_to_move("3c3d")
+        s_black = _format_csa_move_with_comment(b, m0, 120, [m0, m1], BLACK)
+        self.assertEqual(s_black, "+7776FU,'* 120 -3334FU")
+        s_white = _format_csa_move_with_comment(b2, m1, 150, [m1], WHITE)
+        self.assertEqual(s_white, "-3334FU,'* -150")
 
 
 if __name__ == "__main__":

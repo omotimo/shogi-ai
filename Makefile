@@ -16,7 +16,7 @@ NATIVE_LIB := shogi_ai/native/libshogi_core.$(LIB_EXT)
 
 PYTHON ?= python3
 
-.PHONY: build test bench sprt clean floodgate
+.PHONY: build test bench ladder report dataset dataset-1m auto-nnue sprt clean floodgate
 
 build: $(NATIVE_LIB)
 
@@ -30,6 +30,21 @@ test: build
 
 bench: build
 	$(PYTHON) bench_rating.py --label "manual_bench" --eval fast --threads 4 --games 4 --movetime 80 --floodgate
+
+ladder: build
+	$(PYTHON) scripts/benchmark_ladder.py --label "manual_ladder" --games-per-tier 2 --movetime 100 --threads 4
+
+report:
+	$(PYTHON) scripts/report_progress.py
+
+dataset: build
+	$(PYTHON) scripts/generate_dataset.py --from-csa games --selfplay-games 600 --workers 4 --nodes 5000 --random-plies 8 --max-moves 160 --out data/train_v2.jsonl
+
+dataset-1m:
+	$(PYTHON) -u scripts/generate_fs_dataset.py --target-samples 875000 --nodes 1000 --workers 4 --out-dir data/fs_1m
+
+auto-nnue: build
+	$(PYTHON) -u scripts/auto_train_and_eval.py --data data/train_v2.jsonl --label "v6_halfkp_v2" --out weights/halfkp_v2.nnue --epochs 15 --sprt-games 12 --ladder-games 2 --movetime 100 --threads 4
 
 sprt: build
 	$(PYTHON) scripts/sprt_match.py --base classical --test fast --games 10 --movetime 100

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -170,6 +171,7 @@ class FastSearchEngine:
         nnue_path: str | Path = "",
     ) -> None:
         self.core = _get_core(tt_mb=tt_mb)
+        self._search_lock = threading.Lock()
         self.num_threads = max(1, min(16, int(num_threads)))
         self.book = book if book is not None else OpeningBook()
         self.use_book = use_book
@@ -233,25 +235,26 @@ class FastSearchEngine:
         out_pv = (ctypes.c_uint32 * 32)()
         out_pv_len = ctypes.c_int(0)
 
-        self.core.lib.core_search(
-            pieces,
-            hands_flat,
-            int(board.turn),
-            int(board.ply),
-            hash_hist if hash_hist is not None else ctypes.POINTER(ctypes.c_uint64)(),
-            check_hist if check_hist is not None else ctypes.POINTER(ctypes.c_int8)(),
-            hist_count,
-            int(time_limit_ms) if time_limit_ms is not None else 0,
-            int(max_depth),
-            int(nodes_limit) if nodes_limit is not None else 0,
-            int(self.num_threads),
-            ctypes.byref(out_best),
-            ctypes.byref(out_score),
-            ctypes.byref(out_depth),
-            ctypes.byref(out_nodes),
-            out_pv,
-            ctypes.byref(out_pv_len),
-        )
+        with self._search_lock:
+            self.core.lib.core_search(
+                pieces,
+                hands_flat,
+                int(board.turn),
+                int(board.ply),
+                hash_hist if hash_hist is not None else ctypes.POINTER(ctypes.c_uint64)(),
+                check_hist if check_hist is not None else ctypes.POINTER(ctypes.c_int8)(),
+                hist_count,
+                int(time_limit_ms) if time_limit_ms is not None else 0,
+                int(max_depth),
+                int(nodes_limit) if nodes_limit is not None else 0,
+                int(self.num_threads),
+                ctypes.byref(out_best),
+                ctypes.byref(out_score),
+                ctypes.byref(out_depth),
+                ctypes.byref(out_nodes),
+                out_pv,
+                ctypes.byref(out_pv_len),
+            )
 
         elapsed = max(1, int((time.monotonic() - start) * 1000))
         best_move = int(out_best.value)
