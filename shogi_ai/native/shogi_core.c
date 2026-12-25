@@ -1124,6 +1124,8 @@ static inline int evaluate_material_only(const Board *b) {
     return (b->turn == BLACK) ? b->material : -b->material;
 }
 
+static int g_nnue_residual_clamp = 500;
+
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
         int mat = evaluate_material_only(b);
@@ -1137,8 +1139,11 @@ static int evaluate(const Board *b) {
             nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
             res = nnue_forward_acc(acc_own, acc_opp);
         }
-        if (res > 500) res = 500;
-        else if (res < -500) res = -500;
+        int clamp = g_nnue_residual_clamp;
+        if (clamp > 0) {
+            if (res > clamp) res = clamp;
+            else if (res < -clamp) res = -clamp;
+        }
         return mat + res;
     }
     int mg = 0, eg = 0;
@@ -2748,6 +2753,11 @@ static void *worker_entry(void *arg) {
 void core_init(int tt_mb) {
     if (!g_initialized) {
         init_tables();
+        const char *env_clamp = getenv("SHOGIAI_NNUE_CLAMP");
+        if (env_clamp && env_clamp[0] != '\0') {
+            int v = atoi(env_clamp);
+            g_nnue_residual_clamp = (v > 0) ? v : 0;
+        }
         g_initialized = 1;
     }
     if (tt_mb < 4) tt_mb = 4;
@@ -2841,6 +2851,15 @@ void core_unload_nnue(void) {
 
 int core_is_nnue_loaded(void) {
     return g_nnue_loaded;
+}
+
+void core_set_nnue_clamp(int clamp) {
+    g_nnue_residual_clamp = (clamp > 0) ? clamp : 0;
+    core_clear_tt();
+}
+
+int core_get_nnue_clamp(void) {
+    return g_nnue_residual_clamp;
 }
 
 int core_verify_nnue_incremental(

@@ -51,6 +51,12 @@ class _NativeCore:
         lib.core_is_nnue_loaded.argtypes = []
         lib.core_is_nnue_loaded.restype = ctypes.c_int
 
+        lib.core_set_nnue_clamp.argtypes = [ctypes.c_int]
+        lib.core_set_nnue_clamp.restype = None
+
+        lib.core_get_nnue_clamp.argtypes = []
+        lib.core_get_nnue_clamp.restype = ctypes.c_int
+
         lib.core_verify_nnue_incremental.argtypes = [
             ctypes.POINTER(ctypes.c_int8),
             ctypes.POINTER(ctypes.c_int8),
@@ -147,6 +153,16 @@ def is_nnue_loaded_native() -> bool:
     return bool(core.lib.core_is_nnue_loaded())
 
 
+def set_nnue_clamp_native(clamp: int) -> None:
+    core = _get_core()
+    core.lib.core_set_nnue_clamp(int(clamp))
+
+
+def get_nnue_clamp_native() -> int:
+    core = _get_core()
+    return int(core.lib.core_get_nnue_clamp())
+
+
 def verify_nnue_incremental_native(board: Board, moves: list[int]) -> int:
     core = _get_core()
     pieces, hands_flat = _pack_board(board)
@@ -172,6 +188,7 @@ class FastSearchEngine:
         book: Optional[OpeningBook] = None,
         use_book: bool = True,
         nnue_path: str | Path = "",
+        nnue_clamp: Optional[int] = None,
     ) -> None:
         self.core = _get_core(tt_mb=tt_mb)
         self._search_lock = threading.Lock()
@@ -179,6 +196,9 @@ class FastSearchEngine:
         self.book = book if book is not None else OpeningBook()
         self.use_book = use_book
         self.nnue_path = str(nnue_path) if nnue_path else ""
+
+        if nnue_clamp is not None:
+            self.set_nnue_clamp(nnue_clamp)
 
         if self.nnue_path:
             ok = self.load_nnue(self.nnue_path)
@@ -193,6 +213,12 @@ class FastSearchEngine:
 
     def is_nnue_loaded(self) -> bool:
         return bool(self.core.lib.core_is_nnue_loaded())
+
+    def set_nnue_clamp(self, clamp: int) -> None:
+        self.core.lib.core_set_nnue_clamp(int(clamp))
+
+    def get_nnue_clamp(self) -> int:
+        return int(self.core.lib.core_get_nnue_clamp())
 
     def new_game(self) -> None:
         self.core.lib.core_clear_tt()
