@@ -520,22 +520,37 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     }
 
     uint8_t x2[HALFKP_L2] __attribute__((aligned(16)));
+#if defined(__ARM_FEATURE_DOTPROD)
+    for (int o = 0; o < HALFKP_L2; o += 4) {
+        const int8_t *w0 = &g_nnue.l1_weight[(o + 0) * l1x2];
+        const int8_t *w1 = &g_nnue.l1_weight[(o + 1) * l1x2];
+        const int8_t *w2 = &g_nnue.l1_weight[(o + 2) * l1x2];
+        const int8_t *w3 = &g_nnue.l1_weight[(o + 3) * l1x2];
+        int32x4_t a0 = vdupq_n_s32(0);
+        int32x4_t a1 = vdupq_n_s32(0);
+        int32x4_t a2 = vdupq_n_s32(0);
+        int32x4_t a3 = vdupq_n_s32(0);
+        for (int i = 0; i < l1x2; i += 16) {
+            int8x16_t sx = vreinterpretq_s8_u8(vld1q_u8(&x1[i]));
+            a0 = vdotq_s32(a0, sx, vld1q_s8(&w0[i]));
+            a1 = vdotq_s32(a1, sx, vld1q_s8(&w1[i]));
+            a2 = vdotq_s32(a2, sx, vld1q_s8(&w2[i]));
+            a3 = vdotq_s32(a3, sx, vld1q_s8(&w3[i]));
+        }
+        int32_t s0 = (g_nnue.l1_bias[o + 0] + vaddvq_s32(a0)) / qb;
+        int32_t s1 = (g_nnue.l1_bias[o + 1] + vaddvq_s32(a1)) / qb;
+        int32_t s2 = (g_nnue.l1_bias[o + 2] + vaddvq_s32(a2)) / qb;
+        int32_t s3 = (g_nnue.l1_bias[o + 3] + vaddvq_s32(a3)) / qb;
+        x2[o + 0] = (uint8_t)((s0 < 0) ? 0 : ((s0 > 127) ? 127 : s0));
+        x2[o + 1] = (uint8_t)((s1 < 0) ? 0 : ((s1 > 127) ? 127 : s1));
+        x2[o + 2] = (uint8_t)((s2 < 0) ? 0 : ((s2 > 127) ? 127 : s2));
+        x2[o + 3] = (uint8_t)((s3 < 0) ? 0 : ((s3 > 127) ? 127 : s3));
+    }
+#else
     for (int o = 0; o < HALFKP_L2; o++) {
         int32_t sum = g_nnue.l1_bias[o];
         const int8_t *w = &g_nnue.l1_weight[o * l1x2];
-#if defined(__ARM_FEATURE_DOTPROD)
-        int32x4_t vacc0 = vdupq_n_s32(0);
-        int32x4_t vacc1 = vdupq_n_s32(0);
-        for (int i = 0; i < l1x2; i += 32) {
-            int8x16_t sx0 = vreinterpretq_s8_u8(vld1q_u8(&x1[i]));
-            int8x16_t sw0 = vld1q_s8(&w[i]);
-            int8x16_t sx1 = vreinterpretq_s8_u8(vld1q_u8(&x1[i + 16]));
-            int8x16_t sw1 = vld1q_s8(&w[i + 16]);
-            vacc0 = vdotq_s32(vacc0, sx0, sw0);
-            vacc1 = vdotq_s32(vacc1, sx1, sw1);
-        }
-        sum += vaddvq_s32(vaddq_s32(vacc0, vacc1));
-#elif defined(__ARM_NEON)
+#if defined(__ARM_NEON)
         int32x4_t vacc0 = vdupq_n_s32(0);
         int32x4_t vacc1 = vdupq_n_s32(0);
         for (int i = 0; i < l1x2; i += 16) {
@@ -559,6 +574,7 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
         int32_t act = sum / qb;
         x2[o] = (uint8_t)((act < 0) ? 0 : ((act > 127) ? 127 : act));
     }
+#endif
 
     uint8_t x3[HALFKP_L3] __attribute__((aligned(16)));
     for (int o = 0; o < HALFKP_L3; o++) {
