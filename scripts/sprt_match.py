@@ -132,7 +132,13 @@ class IsolatedUSIEngine:
     def new_game(self) -> None:
         self._send("usinewgame")
 
-    def go(self, start_sfen: str, moves_usi: list[str], movetime_ms: int) -> tuple[str, Optional[int]]:
+    def go(
+        self,
+        start_sfen: str,
+        moves_usi: list[str],
+        movetime_ms: int,
+        nodes: int = 0,
+    ) -> tuple[str, Optional[int]]:
         if start_sfen == STARTPOS_SFEN:
             pos_cmd = "position startpos"
         else:
@@ -140,7 +146,10 @@ class IsolatedUSIEngine:
         if moves_usi:
             pos_cmd += " moves " + " ".join(moves_usi)
         self._send(pos_cmd)
-        self._send(f"go movetime {movetime_ms}")
+        if nodes > 0:
+            self._send(f"go nodes {nodes}")
+        else:
+            self._send(f"go movetime {movetime_ms}")
 
         last_score: Optional[int] = None
         assert self.proc.stdout is not None
@@ -185,6 +194,7 @@ def main() -> None:
     parser.add_argument("--openings", default=str(DEFAULT_OPENINGS_PATH))
     parser.add_argument("--games", type=int, default=20)
     parser.add_argument("--movetime", type=int, default=100)
+    parser.add_argument("--nodes", type=int, default=0, help="Fixed node limit per move (0 = use --movetime; immune to CPU contention)")
     parser.add_argument("--max-moves", type=int, default=160)
     parser.add_argument("--elo0", type=float, default=0.0)
     parser.add_argument("--elo1", type=float, default=10.0)
@@ -247,7 +257,7 @@ def main() -> None:
 
                 is_test = board.turn == test_color
                 eng = test_eng if is_test else base_eng
-                usi, score = eng.go(start_sfen, moves_usi, args.movetime)
+                usi, score = eng.go(start_sfen, moves_usi, args.movetime, nodes=args.nodes)
                 if usi in ("resign", "win"):
                     if usi == "win":
                         outcome = 1.0 if is_test else 0.0
