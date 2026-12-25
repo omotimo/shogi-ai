@@ -9,6 +9,7 @@ and converts them to side-to-move `eval_cp` paired with the true game outcome `w
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import gzip
 import json
@@ -219,6 +220,46 @@ def _sfen_dedup_key(sfen: str) -> str:
     return " ".join(parts[:3]) if len(parts) >= 3 else sfen
 
 
+def _parse_csa_file_worker(
+    job: tuple[str, int, int, int, bool, bool, str, int, int, bool],
+) -> list[dict]:
+    (
+        path_str,
+        min_ply,
+        max_ply,
+        min_moves,
+        quiet_only,
+        require_eval,
+        our_user,
+        min_elo,
+        max_abs_eval,
+        drop_zero_eval,
+    ) = job
+    text = Path(path_str).read_text(encoding="utf-8", errors="replace")
+    rows = parse_floodgate_csa_text(
+        text,
+        min_ply=min_ply,
+        max_ply=max_ply,
+        min_moves=min_moves,
+        quiet_only=quiet_only,
+        require_eval=require_eval,
+        our_user=our_user,
+        min_elo=min_elo,
+    )
+    if rows and (max_abs_eval > 0 or drop_zero_eval):
+        out: list[dict] = []
+        for r in rows:
+            ev = r["eval_cp"]
+            if ev is not None:
+                if max_abs_eval > 0 and abs(ev) >= max_abs_eval:
+                    continue
+                if drop_zero_eval and ev == 0:
+                    continue
+            out.append(r)
+        return out
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Parse Floodgate .csa archives into clean quiet .jsonl.gz shards")
     parser.add_argument("--in", dest="inputs", nargs="+", required=True, help="Directories, globs, .csa, or .tar.xz/.tgz/.zip")
@@ -238,6 +279,7 @@ def main() -> None:
     )
     parser.add_argument("--drop-zero-eval", action="store_true", help="Drop positions with eval_cp == 0")
     parser.add_argument("--dedup", action="store_true", help="Deduplicate positions by SFEN board+turn+hands key")
+    parser.add_argument("--workers", type=int, default=1, help="Worker processes for directory .csa parsing")
     parser.add_argument("--shard-size", type=int, default=50000)
     parser.add_argument("--max-games", type=int, default=0, help="Stop after parsing N games (0 = all)")
     parser.add_argument("--clean", action="store_true", help="Write shards to a temp dir and atomically swap into --out-dir")
@@ -260,58 +302,96 @@ def main() -> None:
     total_samples = 0
     seen_keys: set[str] = set() if args.dedup else set()
 
-    for _name, text in iter_csa_texts(args.inputs):
-        total_games += 1
-        rows = parse_floodgate_csa_text(
-            text,
-            min_ply=args.min_ply,
-            max_ply=args.max_ply,
-            min_moves=args.min_moves,
-            quiet_only=not args.include_tactical,
-            require_eval=not args.allow_no_eval,
-            our_user=args.our_user,
-            min_elo=args.min_elo,
-        )
-        if rows:
-            kept_games += 1
-            raw_samples += len(rows)
-            if args.max_abs_eval > 0 or args.drop_zero_eval:
-                kept_rows: list[dict] = []
-                for r in rows:
-                    ev = r["eval_cp"]
-                    if ev is not None:
-                        if args.max_abs_eval > 0 and abs(ev) >= args.max_abs_eval:
-                            eval_filtered += 1
-                            continue
-                        if args.drop_zero_eval and ev == 0:
-                            eval_filtered += 1
-                            continue
-                    kept_rows.append(r)
-                rows = kept_rows
-            if args.dedup:
-                uniq: list[dict] = []
-                for r in rows:
-                    key = _sfen_dedup_key(r["sfen"])
-                    if key in seen_keys:
-                        dedup_skipped += 1
+    def _consume_rows(rows: list[dict], already_eval_filtered: bool = False) -> None:
+        nonlocal kept_games, raw_samples, eval_filtered, dedup_skipped, total_samples, buf, shard_idx
+        if not rows:
+            return
+        kept_games += 1
+        raw_samples += len(rows)
+        if not already_eval_filtered and (args.max_abs_eval > 0 or args.drop_zero_eval):
+            kept_rows: list[dict] = []
+            for r in rows:
+                ev = r["eval_cp"]
+                if ev is not None:
+                    if args.max_abs_eval > 0 and abs(ev) >= args.max_abs_eval:
+                        eval_filtered += 1
                         continue
-                    seen_keys.add(key)
-                    uniq.append(r)
-                rows = uniq
-            buf.extend(rows)
-            total_samples += len(rows)
-            while len(buf) >= args.shard_size:
-                chunk = buf[: args.shard_size]
-                buf = buf[args.shard_size :]
-                sp = _write_shard(write_dir, shard_idx, chunk)
-                print(
-                    f"[sisaku2-fg] saved {sp.name} ({len(chunk):,} samples) | "
-                    f"games={kept_games:,}/{total_games:,} total={total_samples:,} dedup_skip={dedup_skipped:,}",
-                    flush=True,
-                )
-                shard_idx += 1
-        if args.max_games > 0 and total_games >= args.max_games:
-            break
+                    if args.drop_zero_eval and ev == 0:
+                        eval_filtered += 1
+                        continue
+                kept_rows.append(r)
+            rows = kept_rows
+        if args.dedup:
+            uniq: list[dict] = []
+            for r in rows:
+                key = _sfen_dedup_key(r["sfen"])
+                if key in seen_keys:
+                    dedup_skipped += 1
+                    continue
+                seen_keys.add(key)
+                uniq.append(r)
+            rows = uniq
+        buf.extend(rows)
+        total_samples += len(rows)
+        while len(buf) >= args.shard_size:
+            chunk = buf[: args.shard_size]
+            buf = buf[args.shard_size :]
+            sp = _write_shard(write_dir, shard_idx, chunk)
+            print(
+                f"[sisaku2-fg] saved {sp.name} ({len(chunk):,} samples) | "
+                f"games={kept_games:,}/{total_games:,} total={total_samples:,} dedup_skip={dedup_skipped:,}",
+                flush=True,
+            )
+            shard_idx += 1
+
+    # Fast parallel path when inputs are plain directories of .csa files and --workers > 1.
+    csa_files: list[Path] = []
+    use_parallel = args.workers > 1 and all(Path(s).is_dir() for s in args.inputs)
+    if use_parallel:
+        seen_p: set[Path] = set()
+        for s in args.inputs:
+            for p in sorted(Path(s).rglob("*.csa")):
+                rp = p.resolve()
+                if rp not in seen_p:
+                    seen_p.add(rp)
+                    csa_files.append(p)
+        if args.max_games > 0:
+            csa_files = csa_files[: args.max_games]
+        jobs = (
+            (
+                str(p),
+                args.min_ply,
+                args.max_ply,
+                args.min_moves,
+                not args.include_tactical,
+                not args.allow_no_eval,
+                args.our_user,
+                args.min_elo,
+                args.max_abs_eval,
+                args.drop_zero_eval,
+            )
+            for p in csa_files
+        )
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            for rows in pool.map(_parse_csa_file_worker, jobs, chunksize=32):
+                total_games += 1
+                _consume_rows(rows, already_eval_filtered=True)
+    else:
+        for _name, text in iter_csa_texts(args.inputs):
+            total_games += 1
+            rows = parse_floodgate_csa_text(
+                text,
+                min_ply=args.min_ply,
+                max_ply=args.max_ply,
+                min_moves=args.min_moves,
+                quiet_only=not args.include_tactical,
+                require_eval=not args.allow_no_eval,
+                our_user=args.our_user,
+                min_elo=args.min_elo,
+            )
+            _consume_rows(rows, already_eval_filtered=False)
+            if args.max_games > 0 and total_games >= args.max_games:
+                break
 
     if buf:
         sp = _write_shard(write_dir, shard_idx, buf)
