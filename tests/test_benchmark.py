@@ -2,11 +2,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.build_book import build_book_from_csa
+from scripts.benchmark_ladder import (
+    DEFAULT_TIERS,
+    TIER_PRESETS,
+    build_opponent_options,
+    format_ladder_table,
+    parse_tier_spec,
+)
+from scripts.build_book import build_book_from_csa, write_book_atomic
 from scripts.generate_dataset import parse_csa_game
 from scripts.generate_fs_dataset import generate_fs_dataset
 from scripts.label_with_usi import label_positions
-from scripts.parse_floodgate_kifu import iter_csa_texts, parse_floodgate_csa_text
+from scripts.parse_floodgate_kifu import _sfen_dedup_key, iter_csa_texts, parse_floodgate_csa_text
 from scripts.report_progress import build_dashboard_html
 from scripts.usi_match import load_openings
 from shogi_ai.benchmark import (
@@ -270,6 +277,84 @@ class TestBenchmark(unittest.TestCase):
         for key in ("label", "eval", "threads", "tt_mb"):
             self.assertIn(key, cfg)
         self.assertIn(cfg["eval"], ("fast", "nnue", "classical"))
+
+    def test_benchmark_ladder_presets_and_uci_elo(self):
+        self.assertEqual([t["name"] for t in DEFAULT_TIERS], [
+            "FS_L6_n8000",
+            "FS_L10_t100",
+            "FS_L14_t100",
+            "FS_L18_t100",
+            "FS_L20_t150",
+        ])
+        self.assertIn("nodes", TIER_PRESETS)
+        self.assertIn("elo", TIER_PRESETS)
+        self.assertIn("extended", TIER_PRESETS)
+
+        t4 = parse_tier_spec("FS_L20_n100k:20:100000:0")
+        self.assertEqual(t4["uci_elo"], 0)
+        opts4 = build_opponent_options(t4, opp_threads=1)
+        self.assertNotIn("UCI_LimitStrength", opts4)
+
+        t5 = parse_tier_spec("FS_E2400_t150:20:0:150:2400")
+        self.assertEqual(t5["uci_elo"], 2400)
+        opts5 = build_opponent_options(t5, opp_threads=1)
+        self.assertEqual(opts5["UCI_LimitStrength"], "true")
+        self.assertEqual(opts5["UCI_Elo"], "2400")
+
+        md = format_ladder_table(
+            {
+                "label": "test_ext",
+                "timestamp": "2026-12-25 14:00:00",
+                "git_commit": "abc1234",
+                "nnue_path": "",
+                "tiers": [
+                    {
+                        "name": "FS_E2400_t150",
+                        "skill": 20,
+                        "nodes": 0,
+                        "movetime": 150,
+                        "uci_elo": 2400,
+                        "wins": 1,
+                        "losses": 1,
+                        "draws": 0,
+                        "elo_diff": 0.0,
+                    }
+                ],
+            }
+        )
+        self.assertIn("Elo=2400", md)
+
+    def test_build_book_floodgate_filter_and_atomic_write(self):
+        import json
+
+        csa_hi = (
+            "V2\nN+EngineA\nN-EngineB\n+\n"
+            "'black_rate:EngineA+1:4200\n'white_rate:EngineB+2:4050\n"
+            "+7776FU\nT0\n-3334FU\nT0\n+2726FU\nT0\n-8384FU\nT0\n"
+            "%TORYO\n'summary:toryo:EngineA win:EngineB lose\n"
+        )
+        csa_lo = csa_hi.replace(":4050", ":3200")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "hi.csa").write_text(csa_hi, encoding="utf-8")
+            (Path(tmpdir) / "lo.csa").write_text(csa_lo, encoding="utf-8")
+            stats: dict = {}
+            book = build_book_from_csa(
+                tmpdir, max_ply=6, min_count=1, min_winrate=0.5, min_elo=4000, top_k=2, stats_out=stats
+            )
+            self.assertEqual(stats["games_used"], 1)
+            self.assertGreaterEqual(len(book), 2)
+            out_path = Path(tmpdir) / "book.json"
+            out_path.write_text('{"old": {"7g7f": 1}}', encoding="utf-8")
+            write_book_atomic(book, out_path, backup=True)
+            self.assertTrue(out_path.with_suffix(".json.bak").exists())
+            reloaded = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(reloaded, book)
+
+    def test_sfen_dedup_key(self):
+        self.assertEqual(
+            _sfen_dedup_key("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"),
+            _sfen_dedup_key("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 5"),
+        )
 
     def test_run_save_and_format_history(self):
         engine = SearchEngine(evaluator=ClassicalEvaluator(), use_book=False, tt_size=8192)

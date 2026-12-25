@@ -205,10 +205,18 @@ def parse_floodgate_csa_text(
 def _write_shard(out_dir: Path, shard_idx: int, rows: list[dict]) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"train_fg_shard_{shard_idx:04d}.jsonl.gz"
-    with gzip.open(path, "wt", encoding="utf-8") as f:
+    tmp = path.with_suffix(".gz.tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    tmp.replace(path)
     return path
+
+
+def _sfen_dedup_key(sfen: str) -> str:
+    # Strip move number so transpositions collapse to the same key.
+    parts = sfen.split()
+    return " ".join(parts[:3]) if len(parts) >= 3 else sfen
 
 
 def main() -> None:
@@ -222,16 +230,35 @@ def main() -> None:
     parser.add_argument("--allow-no-eval", action="store_true", help="Also keep positions without '* <score> comments")
     parser.add_argument("--our-user", default="", help="Optional username for #WIN/#LOSE mapping")
     parser.add_argument("--min-elo", type=int, default=0, help="Require both players to have rate >= min_elo")
+    parser.add_argument(
+        "--max-abs-eval",
+        type=int,
+        default=0,
+        help="If >0, drop positions with abs(eval_cp) >= max_abs_eval (e.g. 3000 to drop mate/resign caps)",
+    )
+    parser.add_argument("--drop-zero-eval", action="store_true", help="Drop positions with eval_cp == 0")
+    parser.add_argument("--dedup", action="store_true", help="Deduplicate positions by SFEN board+turn+hands key")
     parser.add_argument("--shard-size", type=int, default=50000)
     parser.add_argument("--max-games", type=int, default=0, help="Stop after parsing N games (0 = all)")
+    parser.add_argument("--clean", action="store_true", help="Write shards to a temp dir and atomically swap into --out-dir")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
+    write_dir = out_dir.parent / f".{out_dir.name}.tmp" if args.clean else out_dir
+    if args.clean and write_dir.exists():
+        import shutil
+        shutil.rmtree(write_dir)
+    write_dir.mkdir(parents=True, exist_ok=True)
+
     buf: list[dict] = []
     shard_idx = 0
     total_games = 0
     kept_games = 0
+    raw_samples = 0
+    eval_filtered = 0
+    dedup_skipped = 0
     total_samples = 0
+    seen_keys: set[str] = set() if args.dedup else set()
 
     for _name, text in iter_csa_texts(args.inputs):
         total_games += 1
@@ -247,15 +274,39 @@ def main() -> None:
         )
         if rows:
             kept_games += 1
+            raw_samples += len(rows)
+            if args.max_abs_eval > 0 or args.drop_zero_eval:
+                kept_rows: list[dict] = []
+                for r in rows:
+                    ev = r["eval_cp"]
+                    if ev is not None:
+                        if args.max_abs_eval > 0 and abs(ev) >= args.max_abs_eval:
+                            eval_filtered += 1
+                            continue
+                        if args.drop_zero_eval and ev == 0:
+                            eval_filtered += 1
+                            continue
+                    kept_rows.append(r)
+                rows = kept_rows
+            if args.dedup:
+                uniq: list[dict] = []
+                for r in rows:
+                    key = _sfen_dedup_key(r["sfen"])
+                    if key in seen_keys:
+                        dedup_skipped += 1
+                        continue
+                    seen_keys.add(key)
+                    uniq.append(r)
+                rows = uniq
             buf.extend(rows)
             total_samples += len(rows)
             while len(buf) >= args.shard_size:
                 chunk = buf[: args.shard_size]
                 buf = buf[args.shard_size :]
-                sp = _write_shard(out_dir, shard_idx, chunk)
+                sp = _write_shard(write_dir, shard_idx, chunk)
                 print(
                     f"[sisaku2-fg] saved {sp.name} ({len(chunk):,} samples) | "
-                    f"games={kept_games:,}/{total_games:,} total={total_samples:,}",
+                    f"games={kept_games:,}/{total_games:,} total={total_samples:,} dedup_skip={dedup_skipped:,}",
                     flush=True,
                 )
                 shard_idx += 1
@@ -263,11 +314,24 @@ def main() -> None:
             break
 
     if buf:
-        sp = _write_shard(out_dir, shard_idx, buf)
+        sp = _write_shard(write_dir, shard_idx, buf)
         print(f"[sisaku2-fg] saved {sp.name} ({len(buf):,} samples)", flush=True)
+        shard_idx += 1
 
+    if args.clean:
+        import shutil
+        bak_dir = out_dir.parent / f".{out_dir.name}.bak"
+        if bak_dir.exists():
+            shutil.rmtree(bak_dir)
+        if out_dir.exists():
+            out_dir.rename(bak_dir)
+        write_dir.rename(out_dir)
+
+    total_bytes = sum(p.stat().st_size for p in out_dir.glob("*.jsonl.gz"))
     print(
-        f"Done: kept {kept_games:,}/{total_games:,} games -> {total_samples:,} quiet samples in {out_dir}/",
+        f"Done: kept {kept_games:,}/{total_games:,} games -> {total_samples:,} quiet samples "
+        f"(raw={raw_samples:,}, eval_filtered={eval_filtered:,}, dedup_skipped={dedup_skipped:,}, "
+        f"shards={shard_idx}, size={total_bytes / (1024 * 1024):.1f} MB) in {out_dir}/",
         flush=True,
     )
 
