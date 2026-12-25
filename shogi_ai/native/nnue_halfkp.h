@@ -91,14 +91,24 @@ typedef struct {
 } NNUEDirty;
 
 typedef struct {
+    int16_t acc[HALFKP_MAX_L1] __attribute__((aligned(16)));
+    int8_t  pieces[81];
+    int8_t  hands[2][8];
+    uint8_t valid;
+} FinnyEntry;
+
+typedef struct {
     int16_t acc[HALFKP_MAX_STACK][2][HALFKP_MAX_L1] __attribute__((aligned(16)));
     NNUEDirty dirty[HALFKP_MAX_STACK];
     uint8_t computed[HALFKP_MAX_STACK][2];
+    FinnyEntry finny[2][HALFKP_KING_SQ];
+    uint32_t finny_gen;
     int ply;
 } NNUEState;
 
 static HalfKPWeights g_nnue;
 static int g_nnue_loaded = 0;
+static uint32_t g_nnue_gen = 1;
 
 /* Maps piece_type (1..14) -> 0..12, KING(8) -> -1 */
 static const int HALFKP_PT_IDX[16] = {
@@ -274,6 +284,70 @@ static void nnue_refresh_perspective(
     }
 }
 
+static void nnue_refresh_perspective_cached(
+    NNUEState *st,
+    int16_t *dst,
+    const int8_t *pieces,
+    const int8_t hands[2][8],
+    const int king_sq[2],
+    int persp
+) {
+    int ksq = king_sq[persp];
+    const size_t acc_bytes = (size_t)g_nnue.l1 * sizeof(int16_t);
+    if (ksq < 0) {
+        memcpy(dst, g_nnue.ft_bias, acc_bytes);
+        return;
+    }
+    if (st->finny_gen != g_nnue_gen) {
+        memset(st->finny, 0, sizeof(st->finny));
+        st->finny_gen = g_nnue_gen;
+    }
+    int rel_ksq = (persp == 0) ? ksq : (80 - ksq);
+    FinnyEntry *e = &st->finny[persp][rel_ksq];
+    if (!e->valid) {
+        nnue_refresh_perspective(e->acc, pieces, hands, king_sq, persp);
+        memcpy(e->pieces, pieces, 81);
+        memcpy(e->hands, hands, sizeof(e->hands));
+        e->valid = 1;
+        memcpy(dst, e->acc, acc_bytes);
+        return;
+    }
+
+    for (int sq = 0; sq < 81; sq++) {
+        int old_p = e->pieces[sq];
+        int new_p = pieces[sq];
+        if (old_p == new_p) continue;
+        e->pieces[sq] = (int8_t)new_p;
+        if (old_p && (old_p & 15) != 8) {
+            ft_sub_feature(e->acc, halfkp_board_index(persp, ksq, old_p, sq));
+        }
+        if (new_p && (new_p & 15) != 8) {
+            ft_add_feature(e->acc, halfkp_board_index(persp, ksq, new_p, sq));
+        }
+    }
+    for (int owner = 0; owner < 2; owner++) {
+        for (int pt = 1; pt <= 7; pt++) {
+            int max_c = HALFKP_HAND_MAX[pt];
+            int old_c = e->hands[owner][pt];
+            int new_c = hands[owner][pt];
+            if (old_c > max_c) old_c = max_c;
+            if (new_c > max_c) new_c = max_c;
+            if (old_c == new_c) continue;
+            e->hands[owner][pt] = (int8_t)new_c;
+            if (new_c > old_c) {
+                for (int r = old_c + 1; r <= new_c; r++) {
+                    ft_add_feature(e->acc, halfkp_hand_index(persp, ksq, owner, pt, r));
+                }
+            } else {
+                for (int r = new_c + 1; r <= old_c; r++) {
+                    ft_sub_feature(e->acc, halfkp_hand_index(persp, ksq, owner, pt, r));
+                }
+            }
+        }
+    }
+    memcpy(dst, e->acc, acc_bytes);
+}
+
 static void nnue_refresh_state(
     NNUEState *st,
     const int8_t *pieces,
@@ -281,8 +355,8 @@ static void nnue_refresh_state(
     const int king_sq[2]
 ) {
     st->ply = 0;
-    nnue_refresh_perspective(st->acc[0][0], pieces, hands, king_sq, 0);
-    nnue_refresh_perspective(st->acc[0][1], pieces, hands, king_sq, 1);
+    nnue_refresh_perspective_cached(st, st->acc[0][0], pieces, hands, king_sq, 0);
+    nnue_refresh_perspective_cached(st, st->acc[0][1], pieces, hands, king_sq, 1);
     st->computed[0][0] = 1;
     st->computed[0][1] = 1;
 }
@@ -335,7 +409,7 @@ static void nnue_ensure_computed(
 ) {
     int cur = st->ply;
     if (cur >= HALFKP_MAX_STACK) {
-        nnue_refresh_perspective(st->acc[HALFKP_MAX_STACK - 1][persp], pieces, hands, king_sq, persp);
+        nnue_refresh_perspective_cached(st, st->acc[HALFKP_MAX_STACK - 1][persp], pieces, hands, king_sq, persp);
         return;
     }
     if (st->computed[cur][persp]) return;
@@ -357,7 +431,7 @@ static void nnue_ensure_computed(
     }
 
     if (need_refresh || !st->computed[p][persp]) {
-        nnue_refresh_perspective(st->acc[cur][persp], pieces, hands, king_sq, persp);
+        nnue_refresh_perspective_cached(st, st->acc[cur][persp], pieces, hands, king_sq, persp);
         st->computed[cur][persp] = 1;
         return;
     }
@@ -618,6 +692,8 @@ static int nnue_load_file(const char *path) {
         return 0;
     }
     g_nnue_loaded = 1;
+    g_nnue_gen++;
+    if (g_nnue_gen == 0) g_nnue_gen = 1;
     return 1;
 }
 
