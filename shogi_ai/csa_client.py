@@ -234,6 +234,7 @@ class CSAClient:
 
     def _connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self.socket_timeout)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         sock.settimeout(None)  # Wait indefinitely during game waiting / opponent think
         self._sock = sock
         self._rfile = sock.makefile("r", encoding="utf-8", errors="replace", newline="\n")

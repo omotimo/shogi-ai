@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Parse official Floodgate .csa kifu (files, directories, globs, .tar.xz/.tgz/.tar.bz2/.zip)
+into clean, quiet-filtered HalfKP NNUE training shards (`data/sisaku2_fg/*.jsonl.gz`).
+
+Extracts real 4000+ engine evaluation comments (`'* <black_cp> ...` or inline `,'* <black_cp>`)
+and converts them to side-to-move `eval_cp` paired with the true game outcome `wdl`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import gzip
+import json
+import re
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Iterator, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from shogi_ai.board import Board
+from shogi_ai.constants import BLACK, STARTPOS_SFEN, WHITE, move_captured, move_is_promote
+
+EVAL_COMMENT_RE = re.compile(r"'\*+\s*([+-]?\d+)")
+ABNORMAL_MARKERS = ("#TIME_UP", "#ILLEGAL_MOVE", "#OUTE_SENNICHITE", "#CHUDAN", "#CENSORED")
+ABNORMAL_SUMMARY_TERMS = ("abnormal", "illegal move", "time up", "oute_sennichite", "oute_kaihimore")
+
+
+def iter_csa_texts(specs: list[str]) -> Iterator[tuple[str, str]]:
+    """Yield (source_name, text) from .csa files, directories, globs, or tar/zip archives."""
+    paths: list[Path] = []
+    for spec in specs:
+        p = Path(spec)
+        if p.is_dir():
+            paths.extend(sorted(p.rglob("*.csa")))
+            for ext in ("*.tar.xz", "*.tar.gz", "*.tgz", "*.tar.bz2", "*.zip"):
+                paths.extend(sorted(p.rglob(ext)))
+        elif p.is_file():
+            paths.append(p)
+        else:
+            paths.extend(Path(x) for x in sorted(glob.glob(spec)))
+
+    seen: set[Path] = set()
+    for p in paths:
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        name_low = p.name.lower()
+        if name_low.endswith(".csa"):
+            yield p.name, p.read_text(encoding="utf-8", errors="replace")
+        elif name_low.endswith((".tar.xz", ".tar.gz", ".tgz", ".tar.bz2", ".tar")):
+            with tarfile.open(p, mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or not member.name.lower().endswith(".csa"):
+                        continue
+                    fp = tf.extractfile(member)
+                    if fp is None:
+                        continue
+                    yield member.name, fp.read().decode("utf-8", errors="replace")
+        elif name_low.endswith(".zip"):
+            with zipfile.ZipFile(p, mode="r") as zf:
+                for zname in zf.namelist():
+                    if not zname.lower().endswith(".csa"):
+                        continue
+                    with zf.open(zname) as fp:
+                        yield zname, fp.read().decode("utf-8", errors="replace")
+
+
+def _parse_rate_elo(line: str) -> Optional[int]:
+    parts = line.rsplit(":", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[1].strip())
+    except ValueError:
+        return None
+
+
+def parse_floodgate_csa_text(
+    text: str,
+    min_ply: int = 12,
+    max_ply: int = 220,
+    min_moves: int = 30,
+    quiet_only: bool = True,
+    require_eval: bool = True,
+    our_user: str = "",
+    min_elo: int = 0,
+) -> list[dict]:
+    """Parse a single Floodgate .csa game into side-to-move quiet JSONL samples.
+
+    Returns [] if the game ended abnormally (#TIME_UP, #ILLEGAL_MOVE, etc.) or is too short.
+    """
+    name_b = ""
+    name_w = ""
+    black_elo: Optional[int] = None
+    white_elo: Optional[int] = None
+    summary_line = ""
+    moves_and_evals: list[tuple[str, Optional[int]]] = []
+    markers: list[str] = []
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("N+"):
+            name_b = line[2:].strip()
+        elif line.startswith("N-"):
+            name_w = line[2:].strip()
+        elif line.startswith("'black_rate:"):
+            black_elo = _parse_rate_elo(line)
+        elif line.startswith("'white_rate:"):
+            white_elo = _parse_rate_elo(line)
+        elif line.startswith("'summary:"):
+            summary_line = line
+        elif line.startswith("'*"):
+            # Standard Floodgate next-line comment attached to the previous move
+            if moves_and_evals and moves_and_evals[-1][1] is None:
+                m = EVAL_COMMENT_RE.search(line)
+                if m:
+                    ev = max(-3000, min(3000, int(m.group(1))))
+                    moves_and_evals[-1] = (moves_and_evals[-1][0], ev)
+        elif (line.startswith("+") or line.startswith("-")) and len(line) >= 7:
+            mv = line.split(",", 1)[0].strip()
+            inline_ev: Optional[int] = None
+            m = EVAL_COMMENT_RE.search(line)
+            if m:
+                inline_ev = max(-3000, min(3000, int(m.group(1))))
+            moves_and_evals.append((mv, inline_ev))
+        elif line.startswith("#") or line.startswith("%"):
+            markers.append(line)
+
+    if min_elo > 0 and (black_elo is None or white_elo is None or min(black_elo, white_elo) < min_elo):
+        return []
+    if len(moves_and_evals) < min_moves:
+        return []
+    if any(any(mk.startswith(ab) for ab in ABNORMAL_MARKERS) for mk in markers):
+        return []
+    if summary_line and any(term in summary_line for term in ABNORMAL_SUMMARY_TERMS):
+        return []
+
+    # Determine outcome from BLACK's perspective: 1.0=Black win, 0.0=White win, 0.5=draw
+    black_wdl: Optional[float] = None
+    if summary_line:
+        if summary_line.startswith("'summary:sennichite"):
+            black_wdl = 0.5
+        elif summary_line.startswith("'summary:toryo:") or summary_line.startswith("'summary:kachi:"):
+            if name_b and f":{name_b} win" in summary_line:
+                black_wdl = 1.0
+            elif name_w and f":{name_w} win" in summary_line:
+                black_wdl = 0.0
+
+    if black_wdl is None and any(m.startswith("#DRAW") or m.startswith("#SENNICHITE") or m.startswith("#MAX_MOVES") for m in markers):
+        black_wdl = 0.5
+    elif black_wdl is None and our_user and (name_b == our_user or name_w == our_user):
+        our_is_black = name_b == our_user
+        if any(m.startswith("#WIN") for m in markers):
+            black_wdl = 1.0 if our_is_black else 0.0
+        elif any(m.startswith("#LOSE") for m in markers):
+            black_wdl = 0.0 if our_is_black else 1.0
+
+    if black_wdl is None and any(m.startswith("#RESIGN") or m.startswith("%TORYO") for m in markers):
+        last_mover = BLACK if moves_and_evals[-1][0][0] == "+" else WHITE
+        black_wdl = 1.0 if last_mover == BLACK else 0.0
+
+    if black_wdl is None:
+        return []
+
+    board = Board(STARTPOS_SFEN)
+    samples: list[dict] = []
+    for ply, (csa_mv, black_ev) in enumerate(moves_and_evals):
+        if ply >= max_ply:
+            break
+        try:
+            m = board.csa_to_move(csa_mv)
+            if not board.is_move_legal(m):
+                break
+        except Exception:
+            break
+
+        keep = ply >= min_ply
+        if keep and require_eval and black_ev is None:
+            keep = False
+        if keep and quiet_only:
+            if board.is_in_check(board.turn) or move_captured(m) != 0 or move_is_promote(m):
+                keep = False
+
+        if keep:
+            stm_wdl = black_wdl if board.turn == BLACK else (1.0 - black_wdl)
+            stm_ev = None
+            if black_ev is not None:
+                stm_ev = black_ev if board.turn == BLACK else -black_ev
+            samples.append({"sfen": board.to_sfen(), "eval_cp": stm_ev, "wdl": stm_wdl})
+
+        board.make_move(m)
+
+    return samples
+
+
+def _write_shard(out_dir: Path, shard_idx: int, rows: list[dict]) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"train_fg_shard_{shard_idx:04d}.jsonl.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Parse Floodgate .csa archives into clean quiet .jsonl.gz shards")
+    parser.add_argument("--in", dest="inputs", nargs="+", required=True, help="Directories, globs, .csa, or .tar.xz/.tgz/.zip")
+    parser.add_argument("--out-dir", default="data/sisaku2_fg")
+    parser.add_argument("--min-ply", type=int, default=12)
+    parser.add_argument("--max-ply", type=int, default=220)
+    parser.add_argument("--min-moves", type=int, default=30)
+    parser.add_argument("--include-tactical", action="store_true", help="Disable quiet-position filter")
+    parser.add_argument("--allow-no-eval", action="store_true", help="Also keep positions without '* <score> comments")
+    parser.add_argument("--our-user", default="", help="Optional username for #WIN/#LOSE mapping")
+    parser.add_argument("--min-elo", type=int, default=0, help="Require both players to have rate >= min_elo")
+    parser.add_argument("--shard-size", type=int, default=50000)
+    parser.add_argument("--max-games", type=int, default=0, help="Stop after parsing N games (0 = all)")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    buf: list[dict] = []
+    shard_idx = 0
+    total_games = 0
+    kept_games = 0
+    total_samples = 0
+
+    for _name, text in iter_csa_texts(args.inputs):
+        total_games += 1
+        rows = parse_floodgate_csa_text(
+            text,
+            min_ply=args.min_ply,
+            max_ply=args.max_ply,
+            min_moves=args.min_moves,
+            quiet_only=not args.include_tactical,
+            require_eval=not args.allow_no_eval,
+            our_user=args.our_user,
+            min_elo=args.min_elo,
+        )
+        if rows:
+            kept_games += 1
+            buf.extend(rows)
+            total_samples += len(rows)
+            while len(buf) >= args.shard_size:
+                chunk = buf[: args.shard_size]
+                buf = buf[args.shard_size :]
+                sp = _write_shard(out_dir, shard_idx, chunk)
+                print(
+                    f"[sisaku2-fg] saved {sp.name} ({len(chunk):,} samples) | "
+                    f"games={kept_games:,}/{total_games:,} total={total_samples:,}",
+                    flush=True,
+                )
+                shard_idx += 1
+        if args.max_games > 0 and total_games >= args.max_games:
+            break
+
+    if buf:
+        sp = _write_shard(out_dir, shard_idx, buf)
+        print(f"[sisaku2-fg] saved {sp.name} ({len(buf):,} samples)", flush=True)
+
+    print(
+        f"Done: kept {kept_games:,}/{total_games:,} games -> {total_samples:,} quiet samples in {out_dir}/",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

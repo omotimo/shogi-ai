@@ -6,6 +6,7 @@ from scripts.build_book import build_book_from_csa
 from scripts.generate_dataset import parse_csa_game
 from scripts.generate_fs_dataset import generate_fs_dataset
 from scripts.label_with_usi import label_positions
+from scripts.parse_floodgate_kifu import iter_csa_texts, parse_floodgate_csa_text
 from scripts.report_progress import build_dashboard_html
 from scripts.usi_match import load_openings
 from shogi_ai.benchmark import (
@@ -173,6 +174,94 @@ class TestBenchmark(unittest.TestCase):
             self.assertIn("sfen", first)
             self.assertIn("eval_cp", first)
             self.assertIn("wdl", first)
+
+    def test_parse_floodgate_kifu_eval_and_filters(self):
+        import io
+        import tarfile
+
+        good_csa = (
+            "V2.2\n"
+            "N+sinden3\n"
+            "N-suisho5\n"
+            "+\n"
+            "+7776FU,T1\n'* 30 -3334FU\n"
+            "-3334FU,T1\n'* -15 +2726FU\n"
+            "+2726FU,T1\n'* 40 -8384FU\n"
+            "-8384FU,T1\n'* 20\n"
+            "%TORYO\n"
+            "#RESIGN\n"
+        )
+        rows = parse_floodgate_csa_text(
+            good_csa, min_ply=0, min_moves=2, quiet_only=True, require_eval=True
+        )
+        self.assertEqual(len(rows), 4)
+        # Black to move at ply 0: eval_cp=+30
+        self.assertEqual(rows[0]["eval_cp"], 30)
+        # White to move at ply 1: black_ev=-15 -> stm_ev=+15
+        self.assertEqual(rows[1]["eval_cp"], 15)
+        # Last mover was White -> Black lost (0.0), so ply 0 (Black) wdl=0.0, ply 1 (White) wdl=1.0
+        self.assertEqual(rows[0]["wdl"], 0.0)
+        self.assertEqual(rows[1]["wdl"], 1.0)
+
+        # Abnormal game (#TIME_UP) must be rejected
+        bad_csa = good_csa.replace("%TORYO\n#RESIGN", "#TIME_UP")
+        self.assertEqual(
+            parse_floodgate_csa_text(bad_csa, min_ply=0, min_moves=2, quiet_only=True, require_eval=True),
+            [],
+        )
+
+        # Official Floodgate format ('** <score>, 'black_rate:/'white_rate:, 'summary:toryo:)
+        official_csa = (
+            "V2\n"
+            "N+AKATSUKI_Hyohga\n"
+            "N-suisho11b_raspi4_nobook\n"
+            "+\n"
+            "'black_rate:AKATSUKI_Hyohga+cfee39:4200\n"
+            "'white_rate:suisho11b_raspi4_nobook+707d4f:4100\n"
+            "+2726FU\nT0\n'** 120 +2726FU -8384FU\n"
+            "-8384FU\nT0\n'** 140 +2625FU -8485FU\n"
+            "+2625FU\nT0\n'** 160 -8485FU\n"
+            "-8485FU\nT1\n'** 180 +7776FU\n"
+            "'summary:toryo:AKATSUKI_Hyohga win:suisho11b_raspi4_nobook lose\n"
+        )
+        fg_rows = parse_floodgate_csa_text(
+            official_csa, min_ply=0, min_moves=2, quiet_only=True, require_eval=True, min_elo=4000
+        )
+        self.assertEqual(len(fg_rows), 4)
+        self.assertEqual(fg_rows[0]["eval_cp"], 120)
+        self.assertEqual(fg_rows[0]["wdl"], 1.0)
+        self.assertEqual(fg_rows[1]["eval_cp"], -140)
+        self.assertEqual(fg_rows[1]["wdl"], 0.0)
+        # Filtered out when min_elo exceeds min(black_elo, white_elo)
+        self.assertEqual(
+            parse_floodgate_csa_text(
+                official_csa, min_ply=0, min_moves=2, quiet_only=True, require_eval=True, min_elo=4150
+            ),
+            [],
+        )
+        # Abnormal summary line rejected
+        abn_csa = official_csa.replace(
+            "'summary:toryo:AKATSUKI_Hyohga win:suisho11b_raspi4_nobook lose",
+            "'summary:time up:AKATSUKI_Hyohga win:suisho11b_raspi4_nobook lose",
+        )
+        self.assertEqual(
+            parse_floodgate_csa_text(
+                abn_csa, min_ply=0, min_moves=2, quiet_only=True, require_eval=True, min_elo=4000
+            ),
+            [],
+        )
+
+        # Archive reading (.tar.gz)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tp = Path(tmpdir) / "fg.tar.gz"
+            data = good_csa.encode("utf-8")
+            with tarfile.open(tp, "w:gz") as tf:
+                ti = tarfile.TarInfo("game1.csa")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            extracted = list(iter_csa_texts([str(tp)]))
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0][0], "game1.csa")
 
     def test_run_save_and_format_history(self):
         engine = SearchEngine(evaluator=ClassicalEvaluator(), use_book=False, tt_size=8192)

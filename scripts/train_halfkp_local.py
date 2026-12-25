@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Local Apple M1 / CPU HalfKP NNUE trainer (100% compatible with SHOGIAI_HALFKP1).
 
-Eliminates manual Colab upload/download loops for iterative training.
-Reuses constants and quantized binary export from `shogi_ai.nnue_halfkp`.
+Uses compact flat CSR numpy arrays so 1,000,000+ positions fit comfortably in < 400 MB RAM
+on an 8 GB Apple M1 Mac, with 3-level virtual feature factorization, Material Base +
+HalfKP Residual target, QAT (Straight-Through Estimator), and Gate 0 val_corr validation.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import random
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +29,6 @@ from shogi_ai.nnue_halfkp import (
     HALFKP_BOARD_FE_DIM,
     HALFKP_BOARD_PT_TYPES,
     HALFKP_DIMS,
-    HALFKP_EVAL_SCALE,
     HALFKP_FE_END,
     HALFKP_HAND_MAX,
     HALFKP_HAND_OFF,
@@ -50,9 +51,6 @@ PROMO_OFFSET = 8
 PIECE_VALUE = [0, 90, 320, 400, 520, 600, 850, 980, 0, 540, 540, 550, 560, 1100, 1250, 0]
 HAND_VALUE = [0, 108, 350, 435, 555, 630, 910, 1040]
 
-# 3-level virtual feature factorization lookup: fe (0..2181) -> piece group (0..39)
-#   0..25  : board piece (rel_color * 13 + pt_idx)
-#   26..39 : hand piece  (26 + rel_color * 7 + (pt - 1))
 HALFKP_PIECE_GROUPS = 2 * HALFKP_BOARD_PT_TYPES + 2 * 7  # 40
 
 
@@ -61,7 +59,7 @@ def _build_fe_to_piece_group() -> list[int]:
     for rel_color in (0, 1):
         for pt_idx in range(HALFKP_BOARD_PT_TYPES):
             pg = rel_color * HALFKP_BOARD_PT_TYPES + pt_idx
-            base = (rel_color * HALFKP_BOARD_PT_TYPES + pt_idx) * 81
+            base = pg * 81
             for sq in range(81):
                 lut[base + sq] = pg
         for pt in range(1, 8):
@@ -159,22 +157,61 @@ def sfen_to_halfkp(sfen: str) -> tuple[list[int], list[int], float] | None:
     return build_persp(turn), build_persp(1 - turn), mat_stm
 
 
+@dataclass
+class CSRDataset:
+    own_idx: np.ndarray  # int32 flat
+    own_ptr: np.ndarray  # int64 (n + 1,)
+    opp_idx: np.ndarray  # int32 flat
+    opp_ptr: np.ndarray  # int64 (n + 1,)
+    mat_cp: np.ndarray  # float32 (n,)
+    wdl: np.ndarray  # float32 (n,)
+    eval_cp: np.ndarray  # float32 (n,)
+    has_eval: np.ndarray  # float32 (n,)
+
+    def __len__(self) -> int:
+        return int(self.mat_cp.shape[0])
+
+    def approx_mb(self) -> float:
+        total = (
+            self.own_idx.nbytes
+            + self.own_ptr.nbytes
+            + self.opp_idx.nbytes
+            + self.opp_ptr.nbytes
+            + self.mat_cp.nbytes
+            + self.wdl.nbytes
+            + self.eval_cp.nbytes
+            + self.has_eval.nbytes
+        )
+        return total / (1024.0 * 1024.0)
+
+
 def _open_maybe_gz(path: str):
     if path.endswith(".gz"):
         return gzip.open(path, "rt", encoding="utf-8")
     return open(path, "r", encoding="utf-8")
 
 
-def load_samples(patterns: list[str], max_samples: int = 0) -> list[tuple[list[int], list[int], float, float, float | None]]:
+def load_samples_csr(patterns: list[str], max_samples: int = 0) -> CSRDataset:
     files: list[str] = []
     for pat in patterns:
-        matched = sorted(glob.glob(pat.strip()))
-        files.extend(matched)
+        files.extend(sorted(glob.glob(pat.strip())))
     if not files:
         raise FileNotFoundError(f"No JSONL files matched {patterns!r}")
 
-    samples = []
+    own_chunks: list[np.ndarray] = []
+    opp_chunks: list[np.ndarray] = []
+    own_lens: list[int] = []
+    opp_lens: list[int] = []
+    mats: list[float] = []
+    wdls: list[float] = []
+    evals: list[float] = []
+    has_evals: list[float] = []
+
+    own_buf: list[int] = []
+    opp_buf: list[int] = []
+    count = 0
     skipped = 0
+
     for fp in files:
         with _open_maybe_gz(fp) as f:
             for line in f:
@@ -186,24 +223,96 @@ def load_samples(patterns: list[str], max_samples: int = 0) -> list[tuple[list[i
                 if feats is None:
                     skipped += 1
                     continue
+                f_own, f_opp, mat_cp = feats
+                own_buf.extend(f_own)
+                opp_buf.extend(f_opp)
+                own_lens.append(len(f_own))
+                opp_lens.append(len(f_opp))
+                mats.append(mat_cp)
+                wdls.append(float(row["wdl"]))
                 ev = row.get("eval_cp", None)
-                samples.append((feats[0], feats[1], feats[2], float(row["wdl"]), float(ev) if ev is not None else None))
-                if max_samples > 0 and len(samples) >= max_samples:
-                    print(f"Reached max_samples={max_samples} (skipped={skipped})")
-                    return samples
-    print(f"Loaded {len(samples):,} samples from {len(files)} file(s) (skipped={skipped})")
-    return samples
+                if ev is not None:
+                    evals.append(float(ev))
+                    has_evals.append(1.0)
+                else:
+                    evals.append(0.0)
+                    has_evals.append(0.0)
+                count += 1
+                if len(own_buf) >= 2_000_000:
+                    own_chunks.append(np.asarray(own_buf, dtype=np.int32))
+                    opp_chunks.append(np.asarray(opp_buf, dtype=np.int32))
+                    own_buf.clear()
+                    opp_buf.clear()
+                if max_samples > 0 and count >= max_samples:
+                    break
+        if max_samples > 0 and count >= max_samples:
+            break
+
+    if own_buf:
+        own_chunks.append(np.asarray(own_buf, dtype=np.int32))
+        opp_chunks.append(np.asarray(opp_buf, dtype=np.int32))
+
+    own_idx = np.concatenate(own_chunks) if own_chunks else np.empty((0,), dtype=np.int32)
+    opp_idx = np.concatenate(opp_chunks) if opp_chunks else np.empty((0,), dtype=np.int32)
+    own_ptr = np.zeros((count + 1,), dtype=np.int64)
+    opp_ptr = np.zeros((count + 1,), dtype=np.int64)
+    if count > 0:
+        own_ptr[1:] = np.cumsum(own_lens, dtype=np.int64)
+        opp_ptr[1:] = np.cumsum(opp_lens, dtype=np.int64)
+
+    ds = CSRDataset(
+        own_idx=own_idx,
+        own_ptr=own_ptr,
+        opp_idx=opp_idx,
+        opp_ptr=opp_ptr,
+        mat_cp=np.asarray(mats, dtype=np.float32),
+        wdl=np.asarray(wdls, dtype=np.float32),
+        eval_cp=np.asarray(evals, dtype=np.float32),
+        has_eval=np.asarray(has_evals, dtype=np.float32),
+    )
+    print(f"Loaded {count:,} samples from {len(files)} file(s) (skipped={skipped}, CSR={ds.approx_mb():.1f} MB)", flush=True)
+    return ds
+
+
+def _gather_batch(ds: CSRDataset, ids: np.ndarray, device):
+    import torch
+
+    own_starts = ds.own_ptr[ids]
+    own_ends = ds.own_ptr[ids + 1]
+    own_lens = own_ends - own_starts
+    opp_starts = ds.opp_ptr[ids]
+    opp_ends = ds.opp_ptr[ids + 1]
+    opp_lens = opp_ends - opp_starts
+
+    own_off = np.zeros((len(ids),), dtype=np.int64)
+    opp_off = np.zeros((len(ids),), dtype=np.int64)
+    if len(ids) > 1:
+        own_off[1:] = np.cumsum(own_lens[:-1])
+        opp_off[1:] = np.cumsum(opp_lens[:-1])
+
+    own_flat = np.concatenate([ds.own_idx[s:e] for s, e in zip(own_starts, own_ends)])
+    opp_flat = np.concatenate([ds.opp_idx[s:e] for s, e in zip(opp_starts, opp_ends)])
+
+    return (
+        torch.from_numpy(own_flat).to(device=device, dtype=torch.long),
+        torch.from_numpy(own_off).to(device=device, dtype=torch.long),
+        torch.from_numpy(opp_flat).to(device=device, dtype=torch.long),
+        torch.from_numpy(opp_off).to(device=device, dtype=torch.long),
+        torch.from_numpy(ds.mat_cp[ids]).to(device=device, dtype=torch.float32),
+        torch.from_numpy(ds.wdl[ids]).to(device=device, dtype=torch.float32),
+        torch.from_numpy(ds.eval_cp[ids]).to(device=device, dtype=torch.float32),
+        torch.from_numpy(ds.has_eval[ids]).to(device=device, dtype=torch.float32),
+    )
 
 
 def main() -> None:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from torch.utils.data import DataLoader, Dataset
 
-    parser = argparse.ArgumentParser(description="Train HalfKP NNUE locally and export SHOGIAI_HALFKP1 .nnue")
+    parser = argparse.ArgumentParser(description="Train HalfKP NNUE locally (CSR) and export SHOGIAI_HALFKP1 .nnue")
     parser.add_argument("--data", required=True, help="JSONL/JSONL.GZ path or glob (comma-separated allowed)")
-    parser.add_argument("--out", default="weights/halfkp_v2.nnue", help="Output .nnue path")
+    parser.add_argument("--out", default="weights/halfkp_v7.nnue", help="Output .nnue path")
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--lr", type=float, default=2e-3)
@@ -228,12 +337,6 @@ def main() -> None:
     use_qat = not args.no_qat
 
     class HalfKPNNUE(nn.Module):
-        """3-level factorized HalfKP NNUE with optional QAT (Straight-Through Estimator).
-
-        All 3 embedding tables fold mathematically into a single (176742, L1) table on export,
-        so inference speed and binary format (SHOGIAI_HALFKP1) stay 100% unchanged.
-        """
-
         def __init__(self) -> None:
             super().__init__()
             self.ft = nn.EmbeddingBag(HALFKP_DIMS, HALFKP_L1, mode="sum", sparse=False)
@@ -262,9 +365,9 @@ def main() -> None:
             own_pg = self.fe_to_pg[own_fe]
             opp_pg = self.fe_to_pg[opp_fe]
             b_ft = self.ft_bias
+            h_own = self.ft(own_idx, own_off) + self.ft_shared(own_fe, own_off) + self.ft_piece(own_pg, own_off) + b_ft
+            h_opp = self.ft(opp_idx, opp_off) + self.ft_shared(opp_fe, opp_off) + self.ft_piece(opp_pg, opp_off) + b_ft
             if use_qat:
-                h_own = self.ft(own_idx, own_off) + self.ft_shared(own_fe, own_off) + self.ft_piece(own_pg, own_off) + b_ft
-                h_opp = self.ft(opp_idx, opp_off) + self.ft_shared(opp_fe, opp_off) + self.ft_piece(opp_pg, opp_off) + b_ft
                 h_own = ste_quant(torch.clamp(h_own, 0.0, 1.0), float(HALFKP_QA), 0.0, float(HALFKP_QA))
                 h_opp = ste_quant(torch.clamp(h_opp, 0.0, 1.0), float(HALFKP_QA), 0.0, float(HALFKP_QA))
                 x = torch.cat([h_own, h_opp], dim=1)
@@ -275,22 +378,8 @@ def main() -> None:
                 x = ste_quant(torch.clamp(F.linear(x, w2, self.l2.bias), 0.0, 1.0), float(HALFKP_QA), 0.0, float(HALFKP_QA))
                 return F.linear(x, wo, self.out.bias).squeeze(-1)
 
-            h_own = torch.clamp(
-                self.ft(own_idx, own_off)
-                + self.ft_shared(own_fe, own_off)
-                + self.ft_piece(own_pg, own_off)
-                + b_ft,
-                0.0,
-                1.0,
-            )
-            h_opp = torch.clamp(
-                self.ft(opp_idx, opp_off)
-                + self.ft_shared(opp_fe, opp_off)
-                + self.ft_piece(opp_pg, opp_off)
-                + b_ft,
-                0.0,
-                1.0,
-            )
+            h_own = torch.clamp(h_own, 0.0, 1.0)
+            h_opp = torch.clamp(h_opp, 0.0, 1.0)
             x = torch.cat([h_own, h_opp], dim=1)
             x = torch.clamp(self.l1(x), 0.0, 1.0)
             x = torch.clamp(self.l2(x), 0.0, 1.0)
@@ -300,46 +389,6 @@ def main() -> None:
             shared = self.ft_shared.weight + self.ft_piece.weight[self.fe_to_pg]
             merged = self.ft.weight.view(HALFKP_KING_SQ, HALFKP_FE_END, HALFKP_L1) + shared.unsqueeze(0)
             return merged.reshape(HALFKP_DIMS, HALFKP_L1)
-
-    class HalfKPDataset(Dataset):
-        def __init__(self, data):
-            self.data = data
-
-        def __len__(self):
-            return len(self.data)
-
-        def __getitem__(self, i):
-            return self.data[i]
-
-    def collate_halfkp(batch):
-        own_idx, own_off, opp_idx, opp_off = [], [], [], []
-        mats, wdls, evals, has_eval = [], [], [], []
-        o1 = o2 = 0
-        for f_own, f_opp, mat_cp, wdl, eval_cp in batch:
-            own_off.append(o1)
-            own_idx.extend(f_own)
-            o1 += len(f_own)
-            opp_off.append(o2)
-            opp_idx.extend(f_opp)
-            o2 += len(f_opp)
-            mats.append(mat_cp)
-            wdls.append(wdl)
-            if eval_cp is not None:
-                evals.append(eval_cp)
-                has_eval.append(1.0)
-            else:
-                evals.append(0.0)
-                has_eval.append(0.0)
-        return (
-            torch.tensor(own_idx, dtype=torch.long),
-            torch.tensor(own_off, dtype=torch.long),
-            torch.tensor(opp_idx, dtype=torch.long),
-            torch.tensor(opp_off, dtype=torch.long),
-            torch.tensor(mats, dtype=torch.float32),
-            torch.tensor(wdls, dtype=torch.float32),
-            torch.tensor(evals, dtype=torch.float32),
-            torch.tensor(has_eval, dtype=torch.float32),
-        )
 
     def hybrid_loss(pred, mat_cp, target_wdl, target_eval, has_eval):
         pred_total_cp = mat_cp + pred * float(args.eval_scale)
@@ -371,26 +420,18 @@ def main() -> None:
         return torch.device("cpu")
 
     device = pick_device()
-    print(f"Using device: {device}")
+    print(f"Using device: {device}", flush=True)
 
     t0 = time.monotonic()
-    samples = load_samples(args.data.split(","), max_samples=args.max_samples)
-    rng = random.Random(args.seed)
-    rng.shuffle(samples)
-    val_size = max(1, int(len(samples) * 0.1))
-    val_samples = samples[:val_size]
-    train_samples = samples[val_size:]
-    print(f"Split: train={len(train_samples):,}, val={len(val_samples):,} (loaded in {time.monotonic()-t0:.1f}s)")
-
-    train_loader = DataLoader(
-        HalfKPDataset(train_samples), batch_size=args.batch_size, shuffle=True, collate_fn=collate_halfkp
-    )
-    val_loader = DataLoader(
-        HalfKPDataset(val_samples), batch_size=args.batch_size, shuffle=False, collate_fn=collate_halfkp
-    )
+    ds = load_samples_csr(args.data.split(","), max_samples=args.max_samples)
+    n_total = len(ds)
+    perm = np.random.default_rng(args.seed).permutation(n_total)
+    val_size = max(1, int(n_total * 0.1))
+    val_ids = perm[:val_size]
+    train_ids = perm[val_size:]
+    print(f"Split: train={len(train_ids):,}, val={len(val_ids):,} (loaded in {time.monotonic()-t0:.1f}s)", flush=True)
 
     model = HalfKPNNUE().to(device)
-    # Stronger weight decay on sparse HalfKP residual, light decay on shared/dense layers
     optimizer = torch.optim.AdamW(
         [
             {"params": [model.ft.weight], "weight_decay": 1e-3},
@@ -413,17 +454,20 @@ def main() -> None:
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 
+    bsz = max(1, args.batch_size)
+    rng_np = np.random.default_rng(args.seed)
     best_val = float("inf")
     best_state = None
+
     for ep in range(1, args.epochs + 1):
         ep_t0 = time.monotonic()
+        rng_np.shuffle(train_ids)
         model.train()
         tr_sum = 0.0
         tr_n = 0
-        for own_idx, own_off, opp_idx, opp_off, mat_cp, wdl, ev, has_ev in train_loader:
-            own_idx, own_off = own_idx.to(device), own_off.to(device)
-            opp_idx, opp_off = opp_idx.to(device), opp_off.to(device)
-            mat_cp, wdl, ev, has_ev = mat_cp.to(device), wdl.to(device), ev.to(device), has_ev.to(device)
+        for s in range(0, len(train_ids), bsz):
+            batch_ids = train_ids[s : s + bsz]
+            own_idx, own_off, opp_idx, opp_off, mat_cp, wdl, ev, has_ev = _gather_batch(ds, batch_ids, device)
 
             optimizer.zero_grad()
             pred = model(own_idx, own_off, opp_idx, opp_off)
@@ -436,24 +480,23 @@ def main() -> None:
                 model.l2.weight.clamp_(-1.98, 1.98)
                 model.out.weight.clamp_(-1.98, 1.98)
 
-            bsz = wdl.shape[0]
-            tr_sum += float(loss.item()) * bsz
-            tr_n += bsz
+            n_b = len(batch_ids)
+            tr_sum += float(loss.item()) * n_b
+            tr_n += n_b
         scheduler.step()
 
         model.eval()
         va_sum = 0.0
         va_n = 0
         with torch.no_grad():
-            for own_idx, own_off, opp_idx, opp_off, mat_cp, wdl, ev, has_ev in val_loader:
-                own_idx, own_off = own_idx.to(device), own_off.to(device)
-                opp_idx, opp_off = opp_idx.to(device), opp_off.to(device)
-                mat_cp, wdl, ev, has_ev = mat_cp.to(device), wdl.to(device), ev.to(device), has_ev.to(device)
+            for s in range(0, len(val_ids), bsz):
+                batch_ids = val_ids[s : s + bsz]
+                own_idx, own_off, opp_idx, opp_off, mat_cp, wdl, ev, has_ev = _gather_batch(ds, batch_ids, device)
                 pred = model(own_idx, own_off, opp_idx, opp_off)
                 loss = hybrid_loss(pred, mat_cp, wdl, ev, has_ev)
-                bsz = wdl.shape[0]
-                va_sum += float(loss.item()) * bsz
-                va_n += bsz
+                n_b = len(batch_ids)
+                va_sum += float(loss.item()) * n_b
+                va_n += n_b
 
         tr_loss = tr_sum / max(1, tr_n)
         va_loss = va_sum / max(1, va_n)
@@ -476,13 +519,12 @@ def main() -> None:
     val_preds: list[float] = []
     val_targets: list[float] = []
     with torch.no_grad():
-        for own_idx, own_off, opp_idx, opp_off, mat_cp, wdl, ev, has_ev in val_loader:
-            own_idx, own_off = own_idx.to(device), own_off.to(device)
-            opp_idx, opp_off = opp_idx.to(device), opp_off.to(device)
-            mat_cp_np = mat_cp.numpy()
-            pred_cp = mat_cp_np + (model(own_idx, own_off, opp_idx, opp_off) * float(args.eval_scale)).cpu().numpy()
-            ev_np = ev.numpy()
-            mask = has_ev.numpy() > 0.5
+        for s in range(0, len(val_ids), bsz):
+            batch_ids = val_ids[s : s + bsz]
+            own_idx, own_off, opp_idx, opp_off, mat_cp, _wdl, ev, has_ev = _gather_batch(ds, batch_ids, device)
+            pred_cp = (mat_cp + model(own_idx, own_off, opp_idx, opp_off) * float(args.eval_scale)).cpu().numpy()
+            ev_np = ev.cpu().numpy()
+            mask = has_ev.cpu().numpy() > 0.5
             if mask.any():
                 val_preds.extend(pred_cp[mask].tolist())
                 val_targets.extend(ev_np[mask].tolist())
@@ -537,7 +579,6 @@ def main() -> None:
     )
     print(f"Exported {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB, eval_scale={args.eval_scale})")
 
-    # Cross-check exported quantized .nnue inside C FastSearchEngine (exact static eval)
     try:
         from shogi_ai.board import Board
         from shogi_ai.fast_engine import FastSearchEngine, _pack_board

@@ -16,7 +16,7 @@ NATIVE_LIB := shogi_ai/native/libshogi_core.$(LIB_EXT)
 
 PYTHON ?= python3
 
-.PHONY: build test bench ladder report dataset dataset-1m auto-nnue sprt clean floodgate
+.PHONY: build test bench ladder report dataset dataset-1m sisaku2-parse auto-nnue sprt clean floodgate
 
 build: $(NATIVE_LIB)
 
@@ -42,6 +42,9 @@ dataset: build
 
 dataset-1m:
 	$(PYTHON) -u scripts/generate_fs_dataset.py --target-samples 875000 --nodes 1000 --workers 4 --out-dir data/fs_1m
+
+sisaku2-parse:
+	$(PYTHON) -u scripts/parse_floodgate_kifu.py --in data/floodgate_raw --out-dir data/sisaku2_fg
 
 auto-nnue: build
 	$(PYTHON) -u scripts/auto_train_and_eval.py --data data/train_v2.jsonl --label "v6_halfkp_v2" --out weights/halfkp_v2.nnue --epochs 15 --sprt-games 12 --ladder-games 2 --movetime 100 --threads 4
