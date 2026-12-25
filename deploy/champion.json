@@ -1,9 +1,9 @@
 {
-  "label": "v6_fast_movegen_mate3",
+  "label": "v6_bitboard_mate3",
   "eval": "fast",
   "nnue_path": "",
   "threads": 4,
   "tt_mb": 128,
   "delay_ms": 1500,
-  "notes": "Promoted 16e8048 (fast Mate-3 solver: +96 Elo, 25-14-1 on 40g fixed-node SPRT @ 15k nodes/move) on top of v6_fast_movegen + v2/Finny/4-row SDOT. Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py."
+  "notes": "Promoted 38dfbba (split-64 bitboards bb_lo/bb_hi + ctzll piece/drop iter: exact parity 0/10, +6.8% 1T CPU-time NPS) on top of v6_fast_movegen_mate3 (+21.8% NPS + Mate-3 +96 Elo + v2/Finny/4-row SDOT). Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py."
 }
