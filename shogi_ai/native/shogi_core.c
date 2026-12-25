@@ -409,6 +409,24 @@ static uint64_t compute_full_hash(const Board *b) {
     return h;
 }
 
+static const uint32_t ATK_GOLD_MASK[2] = {
+    (1u << GOLD) | (1u << PRO_PAWN) | (1u << PRO_LANCE) | (1u << PRO_KNIGHT) | (1u << PRO_SILVER),
+    (1u << (WHITE_FLAG | GOLD)) | (1u << (WHITE_FLAG | PRO_PAWN)) | (1u << (WHITE_FLAG | PRO_LANCE)) |
+    (1u << (WHITE_FLAG | PRO_KNIGHT)) | (1u << (WHITE_FLAG | PRO_SILVER))
+};
+static const uint32_t ATK_KING_MASK[2] = {
+    (1u << KING) | (1u << HORSE) | (1u << DRAGON),
+    (1u << (WHITE_FLAG | KING)) | (1u << (WHITE_FLAG | HORSE)) | (1u << (WHITE_FLAG | DRAGON))
+};
+static const uint32_t ATK_BISHOP_MASK[2] = {
+    (1u << BISHOP) | (1u << HORSE),
+    (1u << (WHITE_FLAG | BISHOP)) | (1u << (WHITE_FLAG | HORSE))
+};
+static const uint32_t ATK_ROOK_MASK[2] = {
+    (1u << ROOK) | (1u << DRAGON),
+    (1u << (WHITE_FLAG | ROOK)) | (1u << (WHITE_FLAG | DRAGON))
+};
+
 static int is_square_attacked(const Board *b, int sq, int attacker) {
     const int8_t *pieces = b->pieces;
     int flag = (attacker == WHITE) ? WHITE_FLAG : 0;
@@ -431,47 +449,41 @@ static int is_square_attacked(const Board *b, int sq, int attacker) {
         if (pieces[sl->sq[i]] == p_silver) return 1;
     }
 
-    int p_gold = flag | GOLD;
-    int p_to = flag | PRO_PAWN;
-    int p_ny = flag | PRO_LANCE;
-    int p_nk = flag | PRO_KNIGHT;
-    int p_ng = flag | PRO_SILVER;
+    const uint32_t gold_mask = ATK_GOLD_MASK[attacker];
     sl = &ATT_GOLD_FROM[attacker][sq];
     for (int i = 0; i < sl->count; i++) {
-        int p = pieces[sl->sq[i]];
-        if (p == p_gold || p == p_to || p == p_ny || p == p_nk || p == p_ng) return 1;
+        int p = (unsigned char)pieces[sl->sq[i]];
+        if (p && ((gold_mask >> p) & 1u)) return 1;
     }
 
-    int p_king = flag | KING;
-    int p_horse = flag | HORSE;
-    int p_dragon = flag | DRAGON;
+    const uint32_t king_mask = ATK_KING_MASK[attacker];
     sl = &KING_STEPS[attacker][sq];
     for (int i = 0; i < sl->count; i++) {
-        int p = pieces[sl->sq[i]];
-        if (p == p_king || p == p_horse || p == p_dragon) return 1;
+        int p = (unsigned char)pieces[sl->sq[i]];
+        if (p && ((king_mask >> p) & 1u)) return 1;
     }
 
-    int p_bishop = flag | BISHOP;
+    const uint32_t bishop_mask = ATK_BISHOP_MASK[attacker];
     const RayList *rl = &BISHOP_RAYS[sq];
     for (int r = 0; r < rl->count; r++) {
         const Ray *ray = &rl->ray[r];
         for (int i = 0; i < ray->count; i++) {
-            int p = pieces[ray->sq[i]];
+            int p = (unsigned char)pieces[ray->sq[i]];
             if (p) {
-                if (p == p_bishop || p == p_horse) return 1;
+                if ((bishop_mask >> p) & 1u) return 1;
                 break;
             }
         }
     }
 
-    int p_rook = flag | ROOK;
+    const uint32_t rook_mask = ATK_ROOK_MASK[attacker];
     rl = &ROOK_RAYS[sq];
     for (int r = 0; r < rl->count; r++) {
         const Ray *ray = &rl->ray[r];
         for (int i = 0; i < ray->count; i++) {
-            int p = pieces[ray->sq[i]];
+            int p = (unsigned char)pieces[ray->sq[i]];
             if (p) {
-                if (p == p_rook || p == p_dragon) return 1;
+                if ((rook_mask >> p) & 1u) return 1;
                 break;
             }
         }
@@ -926,7 +938,7 @@ static int gen_legal_moves(Board *b, uint32_t *out_moves, int captures_only) {
     int opp = color ^ 1;
     int my_ksq = b->king_sq[color];
     int opp_ksq = b->king_sq[opp];
-    int in_chk = is_in_check(b, color);
+    int in_chk = b->check_hist[b->hist_len];
     int old_kb = b->king_sq[0], old_kw = b->king_sq[1];
 
     for (int i = 0; i < n; i++) {
