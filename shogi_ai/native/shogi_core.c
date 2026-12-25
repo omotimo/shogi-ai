@@ -1140,7 +1140,6 @@ static int g_nnue_residual_clamp = 500;
 
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
-        int mat = evaluate_material_only(b);
         int res;
         if (b->nnue) {
             res = nnue_evaluate_state(b->nnue, b->pieces, b->hands, b->king_sq, b->turn);
@@ -1151,6 +1150,13 @@ static int evaluate(const Board *b) {
             nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
             res = nnue_forward_acc(acc_own, acc_opp);
         }
+        if (g_nnue.version >= 2) {
+            /* SHOGIAI_HALFKP2 is pure end-to-end NNUE (no material base, no residual clamp) */
+            if (res > MATE_THRESHOLD - 100) res = MATE_THRESHOLD - 100;
+            else if (res < -(MATE_THRESHOLD - 100)) res = -(MATE_THRESHOLD - 100);
+            return res;
+        }
+        int mat = evaluate_material_only(b);
         int clamp = g_nnue_residual_clamp;
         if (clamp > 0) {
             if (res > clamp) res = clamp;
