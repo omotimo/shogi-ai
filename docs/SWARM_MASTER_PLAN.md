@@ -84,6 +84,6 @@
 
 1. **本番 Floodgate デーモン保護＆自動昇格**: 稼働中の `run_floodgate.py`（`sisaku1`）は**対局中に絶対に kill / 再起動しない**。`verifier` が新しいチャンピオン（SPRT 勝者）を `main` にマージした際は、必ず `deploy/champion.json` を更新して `make build`（`libshogi_core.dylib` のアトミック差し替え）を実行する。`scripts/floodgate_supervisor.py` が次の対局開始前に最新のバイナリ・`deploy/champion.json`・`data/book.json` を自動ロードして無停止で強化を反映する。
 2. **厳格な SPRT 採択ゲート**: `make test`（全テスト通過）＋隔離プロセス SPRT（`scripts/sprt_match.py`）で現行チャンピオンに勝った変更のみ `main` にマージする。
-3. **秘密情報・大容量バイナリ除外**: `data/`、`weights/*.nnue`、`logs/`、`games/*.csa` は**絶対に GitHub へコミットしない**。
+3. **Public リポジトリ安全ルール厳守**: [`.agents/rules/public-repo-safety.md`](../.agents/rules/public-repo-safety.md) に従い、秘密情報・Floodgate トリップ・個人メール・ローカルパス・`data/`・`weights/*.nnue`・`logs/`・`games/*.csa` は**絶対に GitHub へコミットしない**。コミット時の `git config user.email` は必ず `241403648+omotimo@users.noreply.github.com` を使うこと。
 4. **ダッシュボード常時更新**: フェーズ節目ごとに `scripts/benchmark_ladder.py` → `scripts/report_progress.py` を回し、`benchmarks/dashboard.html` と `origin/main` を更新する。
 5. **ノンストップ実行**: ユーザー確認待ちで停止せず、各ワーカーを並列稼働させて Phase 1 → Phase 2 → Phase 3 を自律的に推進する。

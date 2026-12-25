@@ -59,8 +59,11 @@ auto-nnue: build
 sprt: build
 	$(PYTHON) scripts/sprt_match.py --base classical --test fast --games 10 --movetime 100
 
+CSA_USER ?= YOUR_USER
+CSA_PASSWORD ?= floodgate-300-10F,YOUR_SECRET_TRIP
+
 floodgate: build
-	$(PYTHON) -u run_floodgate.py --user sisaku1 --password "floodgate-300-10F,YOUR_SECRET_TRIP" --eval fast --threads 4 --tt-mb 64 --games 0 --delay-ms 1500 --verbose
+	$(PYTHON) -u run_floodgate.py --user "$(CSA_USER)" --password "$(CSA_PASSWORD)" --eval fast --threads 4 --tt-mb 64 --games 0 --delay-ms 1500 --verbose
 
 clean:
 	rm -f shogi_ai/native/*.dylib shogi_ai/native/*.dylib.new shogi_ai/native/*.so shogi_ai/native/*.o

@@ -43,13 +43,13 @@ make test    # 全テスト実行（合法手100%一致・HalfKP差分更新一�
 ```bash
 # 手書き強化評価（C + 4スレッド Lazy SMP）
 python3 -u run_floodgate.py \
-  --user sisaku1 \
+  --user YOUR_USER \
   --password "floodgate-300-10F,YOUR_SECRET_TRIP" \
   --eval fast --threads 4 --tt-mb 64 --games 0 --delay-ms 1500
 
 # HalfKP NNUE 学習済み重みを載せて参戦
 python3 -u run_floodgate.py \
-  --user sisaku1 \
+  --user YOUR_USER \
   --password "floodgate-300-10F,YOUR_SECRET_TRIP" \
   --eval fast --nnue-path weights/halfkp_v1.nnue \
   --threads 4 --tt-mb 64 --games 0 --delay-ms 1500
