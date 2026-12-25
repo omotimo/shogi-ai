@@ -382,6 +382,8 @@ typedef struct {
     int8_t hands[2][8];
     int turn;
     int king_sq[2];
+    uint64_t bb_lo[2]; /* squares 0..63 */
+    uint64_t bb_hi[2]; /* squares 64..80 (bits 0..16) */
     int material;
     uint64_t hash;
     int ply;
@@ -392,6 +394,16 @@ typedef struct {
     int8_t check_hist[MAX_HIST];
     NNUEState *nnue;
 } Board;
+
+static inline void bb_set(Board *b, int c, int sq) {
+    if (sq < 64) b->bb_lo[c] |= (1ULL << sq);
+    else b->bb_hi[c] |= (1ULL << (sq - 64));
+}
+
+static inline void bb_clr(Board *b, int c, int sq) {
+    if (sq < 64) b->bb_lo[c] &= ~(1ULL << sq);
+    else b->bb_hi[c] &= ~(1ULL << (sq - 64));
+}
 
 static uint64_t compute_full_hash(const Board *b) {
     uint64_t h = 0ULL;
@@ -538,12 +550,15 @@ static void make_move(Board *b, uint32_t m) {
         b->hands[color][pt] = (int8_t)(old_drop_cnt - 1);
         h ^= ZOBRIST_HAND[color][pt][old_drop_cnt] ^ ZOBRIST_HAND[color][pt][old_drop_cnt - 1];
         b->pieces[to_sq] = (int8_t)p;
+        bb_set(b, color, to_sq);
         h ^= ZOBRIST_BOARD[p][to_sq];
         b->material += sign * (PIECE_VALUE[pt] - HAND_VALUE[pt]);
     } else {
         b->pieces[from_sq] = EMPTY;
+        bb_clr(b, color, from_sq);
         h ^= ZOBRIST_BOARD[p][from_sq];
         if (cap) {
+            bb_clr(b, opp, to_sq);
             h ^= ZOBRIST_BOARD[cap][to_sq];
             int cpt = UNPROMOTE_MAP[cap & PIECE_TYPE_MASK];
             int old_cnt = b->hands[color][cpt];
@@ -555,6 +570,7 @@ static void make_move(Board *b, uint32_t m) {
         }
         placed = promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p;
         b->pieces[to_sq] = (int8_t)placed;
+        bb_set(b, color, to_sq);
         h ^= ZOBRIST_BOARD[placed][to_sq];
         if (promo) {
             b->material += sign * (PIECE_VALUE[placed & PIECE_TYPE_MASK] - PIECE_VALUE[p & PIECE_TYPE_MASK]);
@@ -609,11 +625,15 @@ static void unmake_move(Board *b) {
     if (from_sq >= 81) {
         int pt = from_sq - DROP_OFFSET;
         b->pieces[to_sq] = EMPTY;
+        bb_clr(b, color, to_sq);
         b->hands[color][pt]++;
     } else {
         b->pieces[from_sq] = (int8_t)p;
         b->pieces[to_sq] = (int8_t)cap;
+        bb_clr(b, color, to_sq);
+        bb_set(b, color, from_sq);
         if (cap) {
+            bb_set(b, color ^ 1, to_sq);
             b->hands[color][u->cap_hand_pt] = u->old_cap_cnt;
         }
     }
@@ -671,162 +691,177 @@ static inline void emit_board_move(
     }
 }
 
+static inline void gen_piece_moves(
+    const int8_t *pieces, uint32_t *moves, int *count,
+    int color, int opp_flag, int sq, int p, int captures_only
+) {
+    int pt = p & PIECE_TYPE_MASK;
+    const StepList *sl = NULL;
+    switch (pt) {
+        case PAWN: sl = &PAWN_STEPS[color][sq]; break;
+        case KNIGHT: sl = &KNIGHT_STEPS[color][sq]; break;
+        case SILVER: sl = &SILVER_STEPS[color][sq]; break;
+        case GOLD:
+        case PRO_PAWN:
+        case PRO_LANCE:
+        case PRO_KNIGHT:
+        case PRO_SILVER:
+            sl = &GOLD_STEPS[color][sq]; break;
+        case KING: sl = &KING_STEPS[color][sq]; break;
+        default: break;
+    }
+
+    if (sl != NULL) {
+        for (int i = 0; i < sl->count; i++) {
+            int to_sq = sl->sq[i];
+            int tp = pieces[to_sq];
+            if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                emit_board_move(moves, count, color, sq, to_sq, p, pt, tp, captures_only);
+            }
+        }
+    } else if (pt == LANCE) {
+        const Ray *ray = &LANCE_RAYS[color][sq];
+        for (int i = 0; i < ray->count; i++) {
+            int to_sq = ray->sq[i];
+            int tp = pieces[to_sq];
+            if (tp == EMPTY) {
+                emit_board_move(moves, count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+            } else {
+                if ((tp & WHITE_FLAG) == opp_flag) {
+                    emit_board_move(moves, count, color, sq, to_sq, p, pt, tp, captures_only);
+                }
+                break;
+            }
+        }
+    } else if (pt == BISHOP || pt == HORSE) {
+        const RayList *rl = &BISHOP_RAYS[sq];
+        for (int r = 0; r < rl->count; r++) {
+            const Ray *ray = &rl->ray[r];
+            for (int i = 0; i < ray->count; i++) {
+                int to_sq = ray->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY) {
+                    emit_board_move(moves, count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+                } else {
+                    if ((tp & WHITE_FLAG) == opp_flag) {
+                        emit_board_move(moves, count, color, sq, to_sq, p, pt, tp, captures_only);
+                    }
+                    break;
+                }
+            }
+        }
+        if (pt == HORSE) {
+            const StepList *os = &ORTHO_STEPS[color][sq];
+            for (int i = 0; i < os->count; i++) {
+                int to_sq = os->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                    if (!captures_only || tp) {
+                        moves[(*count)++] = encode_move(sq, to_sq, 0, p, tp);
+                    }
+                }
+            }
+        }
+    } else if (pt == ROOK || pt == DRAGON) {
+        const RayList *rl = &ROOK_RAYS[sq];
+        for (int r = 0; r < rl->count; r++) {
+            const Ray *ray = &rl->ray[r];
+            for (int i = 0; i < ray->count; i++) {
+                int to_sq = ray->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY) {
+                    emit_board_move(moves, count, color, sq, to_sq, p, pt, EMPTY, captures_only);
+                } else {
+                    if ((tp & WHITE_FLAG) == opp_flag) {
+                        emit_board_move(moves, count, color, sq, to_sq, p, pt, tp, captures_only);
+                    }
+                    break;
+                }
+            }
+        }
+        if (pt == DRAGON) {
+            const StepList *ds = &DIAG_STEPS[color][sq];
+            for (int i = 0; i < ds->count; i++) {
+                int to_sq = ds->sq[i];
+                int tp = pieces[to_sq];
+                if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
+                    if (!captures_only || tp) {
+                        moves[(*count)++] = encode_move(sq, to_sq, 0, p, tp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static int gen_pseudo_legal(const Board *b, uint32_t *moves, int captures_only) {
     int count = 0;
     const int8_t *pieces = b->pieces;
     int color = b->turn;
     int my_flag = (color == WHITE) ? WHITE_FLAG : 0;
     int opp_flag = (color == WHITE) ? 0 : WHITE_FLAG;
-    int empty_sqs[NUM_SQ];
-    int empty_cnt = 0;
+    int my_pawn = my_flag | PAWN;
+    uint16_t pawn_file_mask = 0;
 
-    for (int sq = 0; sq < NUM_SQ; sq++) {
+    uint64_t x = b->bb_lo[color];
+    while (x) {
+        int sq = __builtin_ctzll(x);
+        x &= x - 1;
         int p = pieces[sq];
-        if (p == EMPTY) {
-            if (!captures_only) empty_sqs[empty_cnt++] = sq;
-            continue;
-        }
-        if ((p & WHITE_FLAG) != my_flag) continue;
-        int pt = p & PIECE_TYPE_MASK;
-
-        const StepList *sl = NULL;
-        switch (pt) {
-            case PAWN: sl = &PAWN_STEPS[color][sq]; break;
-            case KNIGHT: sl = &KNIGHT_STEPS[color][sq]; break;
-            case SILVER: sl = &SILVER_STEPS[color][sq]; break;
-            case GOLD:
-            case PRO_PAWN:
-            case PRO_LANCE:
-            case PRO_KNIGHT:
-            case PRO_SILVER:
-                sl = &GOLD_STEPS[color][sq]; break;
-            case KING: sl = &KING_STEPS[color][sq]; break;
-            default: break;
-        }
-
-        if (sl != NULL) {
-            for (int i = 0; i < sl->count; i++) {
-                int to_sq = sl->sq[i];
-                int tp = pieces[to_sq];
-                if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
-                    emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
-                }
-            }
-        } else if (pt == LANCE) {
-            const Ray *ray = &LANCE_RAYS[color][sq];
-            for (int i = 0; i < ray->count; i++) {
-                int to_sq = ray->sq[i];
-                int tp = pieces[to_sq];
-                if (tp == EMPTY) {
-                    emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
-                } else {
-                    if ((tp & WHITE_FLAG) == opp_flag) {
-                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
-                    }
-                    break;
-                }
-            }
-        } else if (pt == BISHOP || pt == HORSE) {
-            const RayList *rl = &BISHOP_RAYS[sq];
-            for (int r = 0; r < rl->count; r++) {
-                const Ray *ray = &rl->ray[r];
-                for (int i = 0; i < ray->count; i++) {
-                    int to_sq = ray->sq[i];
-                    int tp = pieces[to_sq];
-                    if (tp == EMPTY) {
-                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
-                    } else {
-                        if ((tp & WHITE_FLAG) == opp_flag) {
-                            emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
-                        }
-                        break;
-                    }
-                }
-            }
-            if (pt == HORSE) {
-                const StepList *os = &ORTHO_STEPS[color][sq];
-                for (int i = 0; i < os->count; i++) {
-                    int to_sq = os->sq[i];
-                    int tp = pieces[to_sq];
-                    if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
-                        if (!captures_only || tp) {
-                            moves[count++] = encode_move(sq, to_sq, 0, p, tp);
-                        }
-                    }
-                }
-            }
-        } else if (pt == ROOK || pt == DRAGON) {
-            const RayList *rl = &ROOK_RAYS[sq];
-            for (int r = 0; r < rl->count; r++) {
-                const Ray *ray = &rl->ray[r];
-                for (int i = 0; i < ray->count; i++) {
-                    int to_sq = ray->sq[i];
-                    int tp = pieces[to_sq];
-                    if (tp == EMPTY) {
-                        emit_board_move(moves, &count, color, sq, to_sq, p, pt, EMPTY, captures_only);
-                    } else {
-                        if ((tp & WHITE_FLAG) == opp_flag) {
-                            emit_board_move(moves, &count, color, sq, to_sq, p, pt, tp, captures_only);
-                        }
-                        break;
-                    }
-                }
-            }
-            if (pt == DRAGON) {
-                const StepList *ds = &DIAG_STEPS[color][sq];
-                for (int i = 0; i < ds->count; i++) {
-                    int to_sq = ds->sq[i];
-                    int tp = pieces[to_sq];
-                    if (tp == EMPTY || (tp & WHITE_FLAG) == opp_flag) {
-                        if (!captures_only || tp) {
-                            moves[count++] = encode_move(sq, to_sq, 0, p, tp);
-                        }
-                    }
-                }
-            }
-        }
+        if (p == my_pawn) pawn_file_mask |= (uint16_t)(1u << (sq % 9));
+        gen_piece_moves(pieces, moves, &count, color, opp_flag, sq, p, captures_only);
+    }
+    x = b->bb_hi[color];
+    while (x) {
+        int sq = 64 + __builtin_ctzll(x);
+        x &= x - 1;
+        int p = pieces[sq];
+        if (p == my_pawn) pawn_file_mask |= (uint16_t)(1u << (sq % 9));
+        gen_piece_moves(pieces, moves, &count, color, opp_flag, sq, p, captures_only);
     }
 
-    if (!captures_only && empty_cnt > 0) {
-        const int8_t *hand = b->hands[color];
-        int has_pawn_file[9] = {0};
-        if (hand[PAWN] > 0) {
-            int my_pawn = my_flag | PAWN;
-            for (int sq = 0; sq < NUM_SQ; sq++) {
-                if (pieces[sq] == my_pawn) has_pawn_file[sq % 9] = 1;
-            }
-        }
-
-        for (int pt = PAWN; pt <= ROOK; pt++) {
-            if (hand[pt] <= 0) continue;
-            int p = my_flag | pt;
-            int drop_from = DROP_OFFSET + pt;
-            if (pt == PAWN) {
-                for (int i = 0; i < empty_cnt; i++) {
-                    int to_sq = empty_sqs[i];
-                    int r = to_sq / 9;
-                    if ((color == BLACK && r == 0) || (color == WHITE && r == 8)) continue;
-                    if (has_pawn_file[to_sq % 9]) continue;
-                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+    if (!captures_only) {
+        uint64_t empty_lo = ~(b->bb_lo[0] | b->bb_lo[1]);
+        uint64_t empty_hi = ~(b->bb_hi[0] | b->bb_hi[1]) & 0x1FFFFULL;
+        if (empty_lo | empty_hi) {
+            const int8_t *hand = b->hands[color];
+            for (int pt = PAWN; pt <= ROOK; pt++) {
+                if (hand[pt] <= 0) continue;
+                int p = my_flag | pt;
+                int drop_from = DROP_OFFSET + pt;
+                uint64_t elo = empty_lo;
+                uint64_t ehi = empty_hi;
+                if (pt == PAWN || pt == LANCE) {
+                    if (color == BLACK) elo &= ~0x1FFULL;
+                    else ehi &= ~0x1FF00ULL;
+                } else if (pt == KNIGHT) {
+                    if (color == BLACK) elo &= ~0x3FFFFULL;
+                    else { elo &= ~(1ULL << 63); ehi &= ~0x1FFFFULL; }
                 }
-            } else if (pt == LANCE) {
-                for (int i = 0; i < empty_cnt; i++) {
-                    int to_sq = empty_sqs[i];
-                    int r = to_sq / 9;
-                    if ((color == BLACK && r == 0) || (color == WHITE && r == 8)) continue;
-                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
-                }
-            } else if (pt == KNIGHT) {
-                for (int i = 0; i < empty_cnt; i++) {
-                    int to_sq = empty_sqs[i];
-                    int r = to_sq / 9;
-                    if ((color == BLACK && r <= 1) || (color == WHITE && r >= 7)) continue;
-                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
-                }
-            } else {
-                for (int i = 0; i < empty_cnt; i++) {
-                    int to_sq = empty_sqs[i];
-                    moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                if (pt == PAWN) {
+                    while (elo) {
+                        int to_sq = __builtin_ctzll(elo);
+                        elo &= elo - 1;
+                        if (pawn_file_mask & (1u << (to_sq % 9))) continue;
+                        moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                    }
+                    while (ehi) {
+                        int to_sq = 64 + __builtin_ctzll(ehi);
+                        ehi &= ehi - 1;
+                        if (pawn_file_mask & (1u << (to_sq % 9))) continue;
+                        moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                    }
+                } else {
+                    while (elo) {
+                        int to_sq = __builtin_ctzll(elo);
+                        elo &= elo - 1;
+                        moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                    }
+                    while (ehi) {
+                        int to_sq = 64 + __builtin_ctzll(ehi);
+                        ehi &= ehi - 1;
+                        moves[count++] = encode_move(drop_from, to_sq, 0, p, EMPTY);
+                    }
                 }
             }
         }
@@ -846,15 +881,19 @@ static inline void make_move_legality(Board *b, uint32_t m, int *cap_hand_pt, in
         int pt = from_sq - DROP_OFFSET;
         b->hands[color][pt]--;
         b->pieces[to_sq] = (int8_t)p;
+        bb_set(b, color, to_sq);
     } else {
         b->pieces[from_sq] = EMPTY;
+        bb_clr(b, color, from_sq);
         if (cap) {
+            bb_clr(b, color ^ 1, to_sq);
             int cpt = UNPROMOTE_MAP[cap & PIECE_TYPE_MASK];
             *cap_hand_pt = cpt;
             *old_cap_cnt = b->hands[color][cpt];
             b->hands[color][cpt]++;
         }
         b->pieces[to_sq] = (int8_t)(promo ? make_piece(color, PROMOTE_MAP[p & PIECE_TYPE_MASK]) : p);
+        bb_set(b, color, to_sq);
         if ((p & PIECE_TYPE_MASK) == KING) {
             b->king_sq[color] = to_sq;
         }
@@ -872,11 +911,15 @@ static inline void unmake_move_legality(Board *b, uint32_t m, int old_ksq_b, int
 
     if (from_sq >= 81) {
         b->pieces[to_sq] = EMPTY;
+        bb_clr(b, color, to_sq);
         b->hands[color][from_sq - DROP_OFFSET]++;
     } else {
         b->pieces[from_sq] = (int8_t)p;
         b->pieces[to_sq] = (int8_t)cap;
+        bb_clr(b, color, to_sq);
+        bb_set(b, color, from_sq);
         if (cap) {
+            bb_set(b, color ^ 1, to_sq);
             b->hands[color][cap_hand_pt] = (int8_t)old_cap_cnt;
         }
     }
@@ -2884,6 +2927,7 @@ static void load_board(Board *b, const int8_t *pieces, const int8_t *hands_flat,
         int p = pieces[sq];
         b->pieces[sq] = (int8_t)p;
         if (!p) continue;
+        bb_set(b, p >> 4, sq);
         int pt = p & PIECE_TYPE_MASK;
         if (pt == KING) {
             b->king_sq[p >> 4] = sq;
