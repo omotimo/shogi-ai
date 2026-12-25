@@ -263,6 +263,14 @@ class TestBenchmark(unittest.TestCase):
             self.assertEqual(len(extracted), 1)
             self.assertEqual(extracted[0][0], "game1.csa")
 
+    def test_champion_config_valid(self):
+        import json
+
+        cfg = json.loads(Path("deploy/champion.json").read_text(encoding="utf-8"))
+        for key in ("label", "eval", "threads", "tt_mb"):
+            self.assertIn(key, cfg)
+        self.assertIn(cfg["eval"], ("fast", "nnue", "classical"))
+
     def test_run_save_and_format_history(self):
         engine = SearchEngine(evaluator=ClassicalEvaluator(), use_book=False, tt_size=8192)
         rec = run_full_benchmark(

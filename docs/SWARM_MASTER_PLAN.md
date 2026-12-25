@@ -82,7 +82,7 @@
 
 ## 5. 絶対遵守の安全・運用ルール
 
-1. **本番 Floodgate デーモン保護**: 稼働中の `run_floodgate.py`（`sisaku1`）は**対局中に絶対に kill / 再起動しない**。必要時のみ `logs/floodgate.log` で対局間であることを確認し、単発 `SIGTERM` で安全停止する。
+1. **本番 Floodgate デーモン保護＆自動昇格**: 稼働中の `run_floodgate.py`（`sisaku1`）は**対局中に絶対に kill / 再起動しない**。`verifier` が新しいチャンピオン（SPRT 勝者）を `main` にマージした際は、必ず `deploy/champion.json` を更新して `make build`（`libshogi_core.dylib` のアトミック差し替え）を実行する。`scripts/floodgate_supervisor.py` が次の対局開始前に最新のバイナリ・`deploy/champion.json`・`data/book.json` を自動ロードして無停止で強化を反映する。
 2. **厳格な SPRT 採択ゲート**: `make test`（全テスト通過）＋隔離プロセス SPRT（`scripts/sprt_match.py`）で現行チャンピオンに勝った変更のみ `main` にマージする。
 3. **秘密情報・大容量バイナリ除外**: `data/`、`weights/*.nnue`、`logs/`、`games/*.csa` は**絶対に GitHub へコミットしない**。
 4. **ダッシュボード常時更新**: フェーズ節目ごとに `scripts/benchmark_ladder.py` → `scripts/report_progress.py` を回し、`benchmarks/dashboard.html` と `origin/main` を更新する。

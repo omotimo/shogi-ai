@@ -1,0 +1,9 @@
+{
+  "label": "v6_mate1_ponder",
+  "eval": "fast",
+  "nnue_path": "",
+  "threads": 4,
+  "tt_mb": 128,
+  "delay_ms": 1500,
+  "notes": "Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py. Update this file + rebuild libshogi_core.dylib when a new candidate passes SPRT (PROMOTE)."
+}
