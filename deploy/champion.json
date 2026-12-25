@@ -1,9 +1,9 @@
 {
-  "label": "v6_mate1_ponder",
+  "label": "v6_fast_movegen",
   "eval": "fast",
   "nnue_path": "",
   "threads": 4,
   "tt_mb": 128,
   "delay_ms": 1500,
-  "notes": "Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py. Update this file + rebuild libshogi_core.dylib when a new candidate passes SPRT (PROMOTE)."
+  "notes": "Promoted 95c0e6f (056833b bitmask is_square_attacked + check_hist reuse: exact parity 0/10, +21.8% 1T CPU-time NPS, 39/39 tests OK). Auto-loaded between Floodgate games by scripts/floodgate_supervisor.py."
 }
