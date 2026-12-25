@@ -523,7 +523,19 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     for (int o = 0; o < HALFKP_L2; o++) {
         int32_t sum = g_nnue.l1_bias[o];
         const int8_t *w = &g_nnue.l1_weight[o * l1x2];
-#ifdef __ARM_NEON
+#if defined(__ARM_FEATURE_DOTPROD)
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < l1x2; i += 32) {
+            int8x16_t sx0 = vreinterpretq_s8_u8(vld1q_u8(&x1[i]));
+            int8x16_t sw0 = vld1q_s8(&w[i]);
+            int8x16_t sx1 = vreinterpretq_s8_u8(vld1q_u8(&x1[i + 16]));
+            int8x16_t sw1 = vld1q_s8(&w[i + 16]);
+            vacc0 = vdotq_s32(vacc0, sx0, sw0);
+            vacc1 = vdotq_s32(vacc1, sx1, sw1);
+        }
+        sum += vaddvq_s32(vaddq_s32(vacc0, vacc1));
+#elif defined(__ARM_NEON)
         int32x4_t vacc0 = vdupq_n_s32(0);
         int32x4_t vacc1 = vdupq_n_s32(0);
         for (int i = 0; i < l1x2; i += 16) {
@@ -552,7 +564,19 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     for (int o = 0; o < HALFKP_L3; o++) {
         int32_t sum = g_nnue.l2_bias[o];
         const int8_t *w = &g_nnue.l2_weight[o * HALFKP_L2];
-#ifdef __ARM_NEON
+#if defined(__ARM_FEATURE_DOTPROD)
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < HALFKP_L2; i += 32) {
+            int8x16_t sx0 = vreinterpretq_s8_u8(vld1q_u8(&x2[i]));
+            int8x16_t sw0 = vld1q_s8(&w[i]);
+            int8x16_t sx1 = vreinterpretq_s8_u8(vld1q_u8(&x2[i + 16]));
+            int8x16_t sw1 = vld1q_s8(&w[i + 16]);
+            vacc0 = vdotq_s32(vacc0, sx0, sw0);
+            vacc1 = vdotq_s32(vacc1, sx1, sw1);
+        }
+        sum += vaddvq_s32(vaddq_s32(vacc0, vacc1));
+#elif defined(__ARM_NEON)
         int32x4_t vacc0 = vdupq_n_s32(0);
         int32x4_t vacc1 = vdupq_n_s32(0);
         for (int i = 0; i < HALFKP_L2; i += 16) {
@@ -578,7 +602,21 @@ static int nnue_forward_acc(const int16_t *acc_own, const int16_t *acc_opp) {
     }
 
     int32_t out = g_nnue.out_bias;
-#ifdef __ARM_NEON
+#if defined(__ARM_FEATURE_DOTPROD)
+    {
+        int32x4_t vacc0 = vdupq_n_s32(0);
+        int32x4_t vacc1 = vdupq_n_s32(0);
+        for (int i = 0; i < HALFKP_L3; i += 32) {
+            int8x16_t sx0 = vreinterpretq_s8_u8(vld1q_u8(&x3[i]));
+            int8x16_t sw0 = vld1q_s8(&g_nnue.out_weight[i]);
+            int8x16_t sx1 = vreinterpretq_s8_u8(vld1q_u8(&x3[i + 16]));
+            int8x16_t sw1 = vld1q_s8(&g_nnue.out_weight[i + 16]);
+            vacc0 = vdotq_s32(vacc0, sx0, sw0);
+            vacc1 = vdotq_s32(vacc1, sx1, sw1);
+        }
+        out += vaddvq_s32(vaddq_s32(vacc0, vacc1));
+    }
+#elif defined(__ARM_NEON)
     {
         int32x4_t vacc0 = vdupq_n_s32(0);
         int32x4_t vacc1 = vdupq_n_s32(0);

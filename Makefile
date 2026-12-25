@@ -2,12 +2,19 @@ UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
     CC ?= clang
     LIB_EXT := dylib
+    UNAME_M := $(shell uname -m)
+    ifeq ($(UNAME_M),arm64)
+        DOTPROD_OK := $(shell sysctl -n hw.optional.arm.FEAT_DotProd 2>/dev/null)
+        ifeq ($(DOTPROD_OK),1)
+            ARCH_FLAGS ?= -march=armv8.2-a+dotprod
+        endif
+    endif
 else
     CC ?= gcc
     LIB_EXT := so
 endif
 
-CFLAGS ?= -O3 -shared -fPIC -pthread
+CFLAGS ?= -O3 $(ARCH_FLAGS) -shared -fPIC -pthread
 LDFLAGS ?= -lm
 
 NATIVE_SRC := shogi_ai/native/shogi_core.c
