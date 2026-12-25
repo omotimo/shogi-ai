@@ -1145,8 +1145,8 @@ static int evaluate(const Board *b) {
         if (b->nnue) {
             res = nnue_evaluate_state(b->nnue, b->pieces, b->hands, b->king_sq, b->turn);
         } else {
-            int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
-            int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+            int16_t acc_own[HALFKP_MAX_L1] __attribute__((aligned(16)));
+            int16_t acc_opp[HALFKP_MAX_L1] __attribute__((aligned(16)));
             nnue_refresh_perspective(acc_own, b->pieces, b->hands, b->king_sq, b->turn);
             nnue_refresh_perspective(acc_opp, b->pieces, b->hands, b->king_sq, b->turn ^ 1);
             res = nnue_forward_acc(acc_own, acc_opp);
@@ -2894,8 +2894,8 @@ int core_verify_nnue_incremental(
     int ok = 1;
     for (int i = 0; i < n_moves; i++) {
         int inc_val = nnue_evaluate_state(st, b.pieces, b.hands, b.king_sq, b.turn);
-        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
-        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+        int16_t acc_own[HALFKP_MAX_L1] __attribute__((aligned(16)));
+        int16_t acc_opp[HALFKP_MAX_L1] __attribute__((aligned(16)));
         nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
         nnue_refresh_perspective(acc_opp, b.pieces, b.hands, b.king_sq, b.turn ^ 1);
         int full_val = nnue_forward_acc(acc_own, acc_opp);
@@ -2907,8 +2907,8 @@ int core_verify_nnue_incremental(
     }
     if (ok == 1) {
         int inc_val = nnue_evaluate_state(st, b.pieces, b.hands, b.king_sq, b.turn);
-        int16_t acc_own[HALFKP_L1] __attribute__((aligned(16)));
-        int16_t acc_opp[HALFKP_L1] __attribute__((aligned(16)));
+        int16_t acc_own[HALFKP_MAX_L1] __attribute__((aligned(16)));
+        int16_t acc_opp[HALFKP_MAX_L1] __attribute__((aligned(16)));
         nnue_refresh_perspective(acc_own, b.pieces, b.hands, b.king_sq, b.turn);
         nnue_refresh_perspective(acc_opp, b.pieces, b.hands, b.king_sq, b.turn ^ 1);
         int full_val = nnue_forward_acc(acc_own, acc_opp);
