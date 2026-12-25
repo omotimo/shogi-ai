@@ -1179,9 +1179,9 @@ static inline int evaluate_material_only(const Board *b) {
     return (b->turn == BLACK) ? b->material : -b->material;
 }
 
-static int g_nnue_residual_clamp = 500;
-static int g_nnue_mat_pct_override = -1; /* -1 = auto (100 for v1, 50 for v2); >=0 = explicit percent */
-static int g_nnue_scale_pct = 100;       /* final eval multiplier percent (e.g. 100, 150, 200) */
+static int g_nnue_clamp_override = -1;     /* -1 = auto (500 for v1, 0 for v2); >=0 = explicit clamp (0 disables) */
+static int g_nnue_mat_pct_override = -1;   /* -1 = auto (100 for v1, 50 for v2); >=0 = explicit percent */
+static int g_nnue_scale_pct = 100;         /* final eval multiplier percent (e.g. 100, 150, 200) */
 
 static int evaluate(const Board *b) {
     if (g_nnue_loaded) {
@@ -1197,12 +1197,10 @@ static int evaluate(const Board *b) {
         }
         int mat_pct = (g_nnue_mat_pct_override >= 0) ? g_nnue_mat_pct_override : ((g_nnue.version >= 2) ? 50 : 100);
         int mat = (mat_pct > 0) ? (int)(((int64_t)evaluate_material_only(b) * mat_pct) / 100) : 0;
-        if (g_nnue.version < 2) {
-            int clamp = g_nnue_residual_clamp;
-            if (clamp > 0) {
-                if (res > clamp) res = clamp;
-                else if (res < -clamp) res = -clamp;
-            }
+        int clamp = (g_nnue_clamp_override >= 0) ? g_nnue_clamp_override : ((g_nnue.version < 2) ? 500 : 0);
+        if (clamp > 0) {
+            if (res > clamp) res = clamp;
+            else if (res < -clamp) res = -clamp;
         }
         int total = mat + res;
         if (g_nnue_scale_pct != 100) {
@@ -2877,7 +2875,7 @@ void core_init(int tt_mb) {
         const char *env_clamp = getenv("SHOGIAI_NNUE_CLAMP");
         if (env_clamp && env_clamp[0] != '\0') {
             int v = atoi(env_clamp);
-            g_nnue_residual_clamp = (v > 0) ? v : 0;
+            g_nnue_clamp_override = (v > 0) ? v : 0;
         }
         const char *env_mat = getenv("SHOGIAI_NNUE_MAT_PCT");
         if (env_mat && env_mat[0] != '\0') {
@@ -2986,12 +2984,12 @@ int core_is_nnue_loaded(void) {
 }
 
 void core_set_nnue_clamp(int clamp) {
-    g_nnue_residual_clamp = (clamp > 0) ? clamp : 0;
+    g_nnue_clamp_override = (clamp > 0) ? clamp : 0;
     core_clear_tt();
 }
 
 int core_get_nnue_clamp(void) {
-    return g_nnue_residual_clamp;
+    return (g_nnue_clamp_override >= 0) ? g_nnue_clamp_override : ((g_nnue.version < 2) ? 500 : 0);
 }
 
 void core_set_nnue_mat_pct(int pct) {
