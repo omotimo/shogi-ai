@@ -2229,27 +2229,26 @@ static int quiescence(SearchWorker *w, int alpha, int beta, int ply, int qply) {
     return best_score;
 }
 
-static uint32_t find_mate1_drop(Board *b) {
+static int collect_checking_drops(const Board *b, uint32_t *cands, int max_cands) {
     int me = b->turn;
     int opp = me ^ 1;
     int opp_ksq = b->king_sq[opp];
-    if (opp_ksq < 0) return MOVE_NONE;
+    if (opp_ksq < 0) return 0;
     const int8_t *hand = b->hands[me];
     if (hand[GOLD] == 0 && hand[SILVER] == 0 && hand[ROOK] == 0 &&
         hand[BISHOP] == 0 && hand[KNIGHT] == 0 && hand[LANCE] == 0) {
-        return MOVE_NONE;
+        return 0;
     }
 
     int kr = opp_ksq / 9;
     int kf = opp_ksq % 9;
-    uint32_t cands[24];
     int nc = 0;
 
     if (hand[GOLD] > 0) {
         const StepList *sl = &ATT_GOLD_FROM[opp][opp_ksq];
         for (int i = 0; i < sl->count; i++) {
             int sq = sl->sq[i];
-            if (b->pieces[sq] == EMPTY && nc < 24) {
+            if (b->pieces[sq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + GOLD, sq, 0, make_piece(me, GOLD), 0);
             }
         }
@@ -2258,7 +2257,7 @@ static uint32_t find_mate1_drop(Board *b) {
         const StepList *sl = &ATT_SILVER_FROM[opp][opp_ksq];
         for (int i = 0; i < sl->count; i++) {
             int sq = sl->sq[i];
-            if (b->pieces[sq] == EMPTY && nc < 24) {
+            if (b->pieces[sq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + SILVER, sq, 0, make_piece(me, SILVER), 0);
             }
         }
@@ -2267,7 +2266,7 @@ static uint32_t find_mate1_drop(Board *b) {
         const StepList *sl = &ORTHO_STEPS[opp][opp_ksq];
         for (int i = 0; i < sl->count; i++) {
             int sq = sl->sq[i];
-            if (b->pieces[sq] == EMPTY && nc < 24) {
+            if (b->pieces[sq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + ROOK, sq, 0, make_piece(me, ROOK), 0);
             }
         }
@@ -2276,7 +2275,7 @@ static uint32_t find_mate1_drop(Board *b) {
         const StepList *sl = &DIAG_STEPS[opp][opp_ksq];
         for (int i = 0; i < sl->count; i++) {
             int sq = sl->sq[i];
-            if (b->pieces[sq] == EMPTY && nc < 24) {
+            if (b->pieces[sq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + BISHOP, sq, 0, make_piece(me, BISHOP), 0);
             }
         }
@@ -2287,7 +2286,7 @@ static uint32_t find_mate1_drop(Board *b) {
             int sq = sl->sq[i];
             int r = sq / 9;
             if ((me == BLACK && r < 2) || (me == WHITE && r > 6)) continue;
-            if (b->pieces[sq] == EMPTY && nc < 24) {
+            if (b->pieces[sq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + KNIGHT, sq, 0, make_piece(me, KNIGHT), 0);
             }
         }
@@ -2296,18 +2295,64 @@ static uint32_t find_mate1_drop(Board *b) {
         int lr = (me == BLACK) ? (kr + 1) : (kr - 1);
         if (lr >= 0 && lr < 9) {
             int lsq = lr * 9 + kf;
-            if (!((me == BLACK && lr == 0) || (me == WHITE && lr == 8)) && b->pieces[lsq] == EMPTY && nc < 24) {
+            if (!((me == BLACK && lr == 0) || (me == WHITE && lr == 8)) && b->pieces[lsq] == EMPTY && nc < max_cands) {
                 cands[nc++] = encode_move(DROP_OFFSET + LANCE, lsq, 0, make_piece(me, LANCE), 0);
             }
         }
     }
+    return nc;
+}
 
+static uint32_t find_mate1_drop(Board *b) {
+    uint32_t cands[24];
+    int nc = collect_checking_drops(b, cands, 24);
     for (int i = 0; i < nc; i++) {
         uint32_t m = cands[i];
         make_move(b, m);
         int mated = !has_legal_move(b);
         unmake_move(b);
         if (mated) return m;
+    }
+    return MOVE_NONE;
+}
+
+static uint32_t find_mate3_drop(Board *b, int *out_plies) {
+    int me = b->turn;
+    const int8_t *hand = b->hands[me];
+    int non_pawn_hand = hand[LANCE] + hand[KNIGHT] + hand[SILVER] + hand[GOLD] + hand[BISHOP] + hand[ROOK];
+    if (non_pawn_hand < 2) return MOVE_NONE;
+
+    uint32_t cands[24];
+    int nc = collect_checking_drops(b, cands, 24);
+    uint32_t evasions[MAX_MOVES];
+
+    for (int i = 0; i < nc; i++) {
+        uint32_t m = cands[i];
+        make_move(b, m);
+        int nev = gen_legal_moves(b, evasions, 0);
+        if (nev == 0) {
+            unmake_move(b);
+            *out_plies = 1;
+            return m;
+        }
+        if (nev <= 6) {
+            int all_mated = 1;
+            for (int e = 0; e < nev; e++) {
+                make_move(b, evasions[e]);
+                uint32_t m1 = find_mate1_drop(b);
+                unmake_move(b);
+                if (m1 == MOVE_NONE) {
+                    all_mated = 0;
+                    break;
+                }
+            }
+            if (all_mated) {
+                unmake_move(b);
+                *out_plies = 3;
+                return m;
+            }
+        }
+        unmake_move(b);
     }
     return MOVE_NONE;
 }
@@ -2352,13 +2397,23 @@ static int pvs(SearchWorker *w, int depth, int alpha, int beta, int ply, int all
         depth--;
     }
 
-    /* Fast 1-ply non-pawn drop mate check */
-    if (excluded_move == MOVE_NONE && !in_chk && depth <= 2 && abs(beta) < MATE_THRESHOLD) {
-        uint32_t mate_m = find_mate1_drop(b);
-        if (mate_m != MOVE_NONE) {
-            int mscore = MATE_SCORE - (ply + 1);
-            tt_store(h, depth, score_to_tt(mscore, ply), TT_EXACT, mate_m);
-            return mscore;
+    /* Fast 1-ply / 3-ply non-pawn drop mate check */
+    if (excluded_move == MOVE_NONE && !in_chk && depth <= 3 && abs(beta) < MATE_THRESHOLD) {
+        if (depth <= 2) {
+            uint32_t mate_m = find_mate1_drop(b);
+            if (mate_m != MOVE_NONE) {
+                int mscore = MATE_SCORE - (ply + 1);
+                tt_store(h, depth, score_to_tt(mscore, ply), TT_EXACT, mate_m);
+                return mscore;
+            }
+        } else {
+            int mate_plies = 0;
+            uint32_t mate_m = find_mate3_drop(b, &mate_plies);
+            if (mate_m != MOVE_NONE) {
+                int mscore = MATE_SCORE - (ply + mate_plies);
+                tt_store(h, depth, score_to_tt(mscore, ply), TT_EXACT, mate_m);
+                return mscore;
+            }
         }
     }
 
