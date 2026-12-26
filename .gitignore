@@ -17,6 +17,10 @@ __pycache__/
 *.dylib.new
 *.dll
 
+# Local secrets
+.env
+deploy/.env
+
 # Model weights, datasets, game logs
 weights/*.nnue
 weights/*.npz
