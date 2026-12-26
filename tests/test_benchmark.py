@@ -288,6 +288,23 @@ class TestBenchmark(unittest.TestCase):
         ])
         self.assertEqual(scan_text(good, label="sample.txt", local_user="alice"), [])
 
+    def test_public_safety_cli_json(self):
+        import json
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, "scripts/check_public_safety.py", "--all-tracked", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "all-tracked")
+        self.assertEqual(payload["violations"], [])
+
     def test_champion_config_valid(self):
         import json
 

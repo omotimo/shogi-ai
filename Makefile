@@ -23,7 +23,7 @@ NATIVE_LIB := shogi_ai/native/libshogi_core.$(LIB_EXT)
 
 PYTHON ?= python3
 
-.PHONY: build test bench ladder report dataset dataset-1m sisaku2-parse auto-nnue sprt clean floodgate
+.PHONY: build test safety bench ladder report dataset dataset-1m sisaku2-parse auto-nnue sprt clean floodgate
 
 build: $(NATIVE_LIB)
 
@@ -34,6 +34,9 @@ $(NATIVE_LIB): $(NATIVE_SRC) $(NATIVE_HDR)
 
 test: build
 	$(PYTHON) -m unittest discover -s tests -v
+
+safety:
+	$(PYTHON) scripts/check_public_safety.py --all-tracked
 
 bench: build
 	$(PYTHON) bench_rating.py --label "manual_bench" --eval fast --threads 4 --games 4 --movetime 80 --floodgate

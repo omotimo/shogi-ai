@@ -9,6 +9,7 @@ personal/academic emails, non-placeholder Floodgate tripcodes, and private keys.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -138,9 +139,14 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--staged", action="store_true", help="Scan staged changes (default)")
     group.add_argument("--all-tracked", action="store_true", help="Scan all git-tracked files")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON summary to stdout")
     args = parser.parse_args()
 
+    mode = "all-tracked" if args.all_tracked else "staged"
     violations = check_all_tracked() if args.all_tracked else check_staged()
+    if args.json:
+        print(json.dumps({"ok": not violations, "mode": mode, "violations": violations}))
+        return 1 if violations else 0
     if violations:
         print("[public-safety] BLOCKED — violations found:", file=sys.stderr)
         for v in violations:
