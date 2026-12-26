@@ -270,6 +270,24 @@ class TestBenchmark(unittest.TestCase):
             self.assertEqual(len(extracted), 1)
             self.assertEqual(extracted[0][0], "game1.csa")
 
+    def test_public_safety_scanner(self):
+        from scripts.check_public_safety import scan_text
+
+        bad = "\n".join([
+            "path=/" + "Users" + "/alice/shogi-ai",
+            "email=alice@" + "gmail.com",
+            "pw=" + "floodgate-300-10F," + "RealSecret123",
+        ])
+        found = scan_text(bad, label="sample.txt", local_user="alice")
+        self.assertGreaterEqual(len(found), 3)
+
+        good = "\n".join([
+            "email=241403648+omotimo@users.noreply.github.com",
+            "pw=floodgate-300-10F,YOUR_SECRET_TRIP",
+            "doc=/Users/.../example",
+        ])
+        self.assertEqual(scan_text(good, label="sample.txt", local_user="alice"), [])
+
     def test_champion_config_valid(self):
         import json
 
