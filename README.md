@@ -1,6 +1,7 @@
 # ShogiAI
 
 [![CI](https://github.com/omotimo/shogi-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/omotimo/shogi-ai/actions/workflows/ci.yml)
+[![Live Dashboard](https://img.shields.io/badge/Dashboard-GitHub%20Pages-2ea44f)](https://omotimo.github.io/shogi-ai/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![C](https://img.shields.io/badge/C-ARM%20NEON%20%2F%20SDOT-555555)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
@@ -151,7 +152,9 @@ shogi-ai/
 │   ├── benchmark_ladder.py            # 外部 USI エンジン多段ラダー
 │   └── report_progress.py             # オフライン SVG HTML ダッシュボード生成
 ├── deploy/                            # champion.json / Dockerfile / systemd / README
-├── docs/SWARM_MASTER_PLAN.md          # 自律改善ロードマップ
+├── docs/
+│   ├── ROADMAP.md                     # 技術マイルストーン・今後の開発計画
+│   └── SWARM_MASTER_PLAN.md           # 自律改善ロードマップ
 ├── notebooks/                         # Colab Pro GPU 学習ノートブック
 ├── benchmarks/                        # openings.sfen / 履歴 JSONL / dashboard.html
 └── tests/                             # 単体・E2E・整合性テスト (39 tests)
